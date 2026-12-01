@@ -40,7 +40,7 @@ backend/
 
 ## 数据目录
 
-默认数据根目录是 `data/`；设置 `RH_WORKFLOW_DESK_DATA_ROOT` 后可以切换到其他本地数据目录。
+默认数据根目录是 `data/`；设置 `RH_WORKFLOW_DESK_DATA_ROOT` 后可以切换到其他本地数据目录。工作流库目录默认与数据根目录相同，设置 `RH_WORKFLOW_LIBRARY_ROOT` 后可将 `workflow/`、`workflow-registry.json` 与 `workflow-folders.json` 单独指向共享工作流库根目录（写入通过 `.workflow-library.lock` 文件锁串行化），同时保持各应用自身的 `keys.json`、`accounts.json`、`tasks.sqlite3` 与 `outputs/` 隔离在各自的 `DATA_ROOT` 中。
 
 - `data/keys.json`：本地 API Key 和 `api_key_strategy` 调度策略；仪表盘余额按 `account_id` 每个账号只选最近一次成功查询的一个 API Key，同一账号的其他 Key 不参与余额累加，无法识别账号的旧 Key 按站点归并。
 - `data/accounts.json`：账号名称、站点和签到状态，不保存密码或 token。

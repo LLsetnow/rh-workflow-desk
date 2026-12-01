@@ -14,8 +14,14 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from rh_cli.config import list_keys
 from rh_cli.errors import RhCliError
@@ -50,11 +56,33 @@ from .video_downloader import extract_social_video_url, social_video_platform, d
 WEB_ROOT = Path(__file__).resolve().parents[1]
 _DATA_ROOT_OVERRIDE = os.environ.get("RH_WORKFLOW_DESK_DATA_ROOT", "").strip()
 DATA_ROOT = Path(_DATA_ROOT_OVERRIDE).expanduser().resolve() if _DATA_ROOT_OVERRIDE else WEB_ROOT / "data"
+
+
+def _resolve_workflow_library_root(default_root: Path) -> Path:
+    """Resolve the shared workflow library root directory.
+
+    Accepts either a ``data``-style parent directory (containing
+    ``workflow-registry.json`` and ``workflow/``) or the ``workflow`` directory
+    itself.  When ``RH_WORKFLOW_LIBRARY_ROOT`` is unset, falls back to
+    ``default_root`` (``DATA_ROOT``).
+    """
+    override = os.environ.get("RH_WORKFLOW_LIBRARY_ROOT", "").strip()
+    if not override:
+        return default_root
+    candidate = Path(override).expanduser().resolve()
+    if candidate.name == "workflow" and not (candidate / "workflow-registry.json").exists():
+        return candidate.parent
+    return candidate
+
+
 # A library workflow is a directory package.  Keep the singular directory
 # name separate from the historical ``workflows/<id>.json`` layout so the
 # store can migrate existing installations without making task snapshots
-# depend on the library files.
-WORKFLOW_ROOT = DATA_ROOT / "workflow"
+# depend on the library files.  The workflow library can optionally be shared
+# across local apps via ``RH_WORKFLOW_LIBRARY_ROOT`` while keeping each app's
+# keys, accounts, SQLite tasks and outputs isolated inside ``DATA_ROOT``.
+WORKFLOW_LIBRARY_ROOT = _resolve_workflow_library_root(DATA_ROOT)
+WORKFLOW_ROOT = WORKFLOW_LIBRARY_ROOT / "workflow"
 OUTPUT_ROOT = DATA_ROOT / "outputs"
 KEYS_PATH = DATA_ROOT / "keys.json"
 ACCOUNTS_PATH = DATA_ROOT / "accounts.json"
@@ -1763,6 +1791,7 @@ class LocalStore:
         for directory in (DATA_ROOT, WORKFLOW_ROOT, OUTPUT_ROOT):
             directory.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._workflow_lock_local = threading.local()
         self._usage_backfill_stop = threading.Event()
         self._usage_backfill_thread: threading.Thread | None = None
         self._usage_backfill_task_ids: list[str] = []
@@ -2787,8 +2816,49 @@ class LocalStore:
         self._write_json_file(data)
         return self.telegram_settings()
 
+    @staticmethod
+    def _workflow_library_root() -> Path:
+        return WORKFLOW_ROOT.parent
+
+    @contextmanager
+    def _workflow_library_lock(self):
+        """Serialize workflow library mutations across threads and local processes."""
+        depth = int(getattr(self._workflow_lock_local, "depth", 0))
+        if depth > 0:
+            self._workflow_lock_local.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._workflow_lock_local.depth = depth
+            return
+        with self._lock:
+            lock_path = self._workflow_library_root() / ".workflow-library.lock"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = None
+            try:
+                if fcntl is not None:
+                    handle = open(lock_path, "a+", encoding="utf-8")
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                self._workflow_lock_local.depth = 1
+                yield
+            finally:
+                self._workflow_lock_local.depth = 0
+                if handle is not None:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+
+    @staticmethod
+    def _atomic_temp_path(path: Path) -> Path:
+        return path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+
     def _workflow_registry_path(self) -> Path:
-        return DATA_ROOT / "workflow-registry.json"
+        return self._workflow_library_root() / "workflow-registry.json"
 
     @staticmethod
     def _workflow_id(workflow_id: str) -> str:
@@ -2797,9 +2867,9 @@ class LocalStore:
             raise RhCliError("WORKFLOW_NOT_FOUND", f"工作流 ID 无效：{workflow_id}")
         return clean_id
 
-    @staticmethod
-    def _legacy_workflow_root() -> Path:
-        return DATA_ROOT / "workflows"
+    @classmethod
+    def _legacy_workflow_root(cls) -> Path:
+        return cls._workflow_library_root() / "workflows"
 
     @staticmethod
     def _package_layout_enabled() -> bool:
@@ -2819,10 +2889,10 @@ class LocalStore:
 
     def _legacy_registry_entry_path(self, workflow_id: str) -> Path:
         clean_id = self._workflow_id(workflow_id)
-        return DATA_ROOT / "workflow-registry" / f"{clean_id}.json"
+        return self._workflow_library_root() / "workflow-registry" / f"{clean_id}.json"
 
     def _workflow_registry_entries_root(self) -> Path:
-        return DATA_ROOT / "workflow-registry"
+        return self._workflow_library_root() / "workflow-registry"
 
     def _workflow_registry_entry_path(self, workflow_id: str) -> Path:
         clean_id = self._workflow_id(workflow_id)
@@ -3044,7 +3114,7 @@ class LocalStore:
         if reference:
             candidate = Path(reference).expanduser()
             if not candidate.is_absolute():
-                candidate = DATA_ROOT / candidate
+                candidate = self._workflow_library_root() / candidate
             try:
                 resolved = candidate.resolve()
                 resolved.relative_to(legacy_root.resolve())
@@ -3096,7 +3166,7 @@ class LocalStore:
             return fallback
         candidate = Path(reference).expanduser()
         if not candidate.is_absolute():
-            candidate = DATA_ROOT / candidate
+            candidate = self._workflow_library_root() / candidate
         try:
             resolved = candidate.resolve()
             allowed_root = WORKFLOW_ROOT.resolve() if self._package_layout_enabled() else self._legacy_workflow_root().resolve()
@@ -3201,11 +3271,12 @@ class LocalStore:
         # new layout.  The old detailed sidecars remain a read-only fallback
         # while an installation is being migrated.
         if self._package_layout_enabled() and not records:
+            library_root = self._workflow_library_root()
             for manifest in sorted(WORKFLOW_ROOT.glob(f"*/{WORKFLOW_PACKAGE_MANIFEST_FILENAME}")):
                 workflow_id = manifest.parent.name
                 entry = self._read_workflow_registry_entry(manifest, workflow_id)
                 if entry is not None:
-                    records.append({"id": workflow_id, "file": str(manifest.relative_to(DATA_ROOT))})
+                    records.append({"id": workflow_id, "file": str(manifest.relative_to(library_root))})
 
         data_root = path.parent.resolve()
         entries_root = self._workflow_registry_entries_root().resolve()
@@ -3258,55 +3329,56 @@ class LocalStore:
         return result
 
     def _write_workflow_registry(self, records: list[dict[str, Any]]) -> None:
-        path = self._workflow_registry_path()
-        entries_root = self._workflow_registry_entries_root()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not self._package_layout_enabled():
-            entries_root.mkdir(parents=True, exist_ok=True)
-        index_records: list[dict[str, str]] = []
-        for record in records:
-            if not isinstance(record, dict):
-                continue
-            workflow_id = str(record.get("id") or "").strip()
-            if not workflow_id:
-                continue
-            saved_record = dict(record)
-            saved_record["workflow_file"] = self._workflow_relative_file(workflow_id)
-            if self._package_layout_enabled():
-                saved_record["prompt_group_file"] = self._workflow_relative_prompt_group_file(workflow_id)
-                saved_record["manifest_file"] = f"workflow/{workflow_id}/{WORKFLOW_PACKAGE_MANIFEST_FILENAME}"
-                saved_record["package_dir"] = f"workflow/{workflow_id}"
-            elif str(saved_record.get("prompt_group_id") or "").strip() or str(saved_record.get("prompt_group_file") or "").strip():
-                saved_record["prompt_group_file"] = self._workflow_relative_prompt_group_file(workflow_id)
-            else:
-                saved_record.pop("prompt_group_file", None)
-            entry_path = self._workflow_registry_entry_path(workflow_id)
-            entry_path.parent.mkdir(parents=True, exist_ok=True)
-            entry_temporary = entry_path.with_suffix(entry_path.suffix + ".tmp")
-            entry_temporary.write_text(json.dumps(saved_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.chmod(entry_temporary, 0o600)
-            entry_temporary.replace(entry_path)
-            index_records.append(
-                {
-                    "id": workflow_id,
-                    "file": str(entry_path.relative_to(path.parent)),
-                }
+        with self._workflow_library_lock():
+            path = self._workflow_registry_path()
+            entries_root = self._workflow_registry_entries_root()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not self._package_layout_enabled():
+                entries_root.mkdir(parents=True, exist_ok=True)
+            index_records: list[dict[str, str]] = []
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                workflow_id = str(record.get("id") or "").strip()
+                if not workflow_id:
+                    continue
+                saved_record = dict(record)
+                saved_record["workflow_file"] = self._workflow_relative_file(workflow_id)
+                if self._package_layout_enabled():
+                    saved_record["prompt_group_file"] = self._workflow_relative_prompt_group_file(workflow_id)
+                    saved_record["manifest_file"] = f"workflow/{workflow_id}/{WORKFLOW_PACKAGE_MANIFEST_FILENAME}"
+                    saved_record["package_dir"] = f"workflow/{workflow_id}"
+                elif str(saved_record.get("prompt_group_id") or "").strip() or str(saved_record.get("prompt_group_file") or "").strip():
+                    saved_record["prompt_group_file"] = self._workflow_relative_prompt_group_file(workflow_id)
+                else:
+                    saved_record.pop("prompt_group_file", None)
+                entry_path = self._workflow_registry_entry_path(workflow_id)
+                entry_path.parent.mkdir(parents=True, exist_ok=True)
+                entry_temporary = self._atomic_temp_path(entry_path)
+                entry_temporary.write_text(json.dumps(saved_record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.chmod(entry_temporary, 0o600)
+                entry_temporary.replace(entry_path)
+                index_records.append(
+                    {
+                        "id": workflow_id,
+                        "file": str(entry_path.relative_to(path.parent)),
+                    }
+                )
+            temporary = self._atomic_temp_path(path)
+            temporary.write_text(
+                json.dumps(
+                    {"version": WORKFLOW_REGISTRY_FORMAT_VERSION, "workflows": index_records},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
             )
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(
-                {"version": WORKFLOW_REGISTRY_FORMAT_VERSION, "workflows": index_records},
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        os.chmod(temporary, 0o600)
-        temporary.replace(path)
+            os.chmod(temporary, 0o600)
+            temporary.replace(path)
 
     def _workflow_folder_registry_path(self) -> Path:
-        return WORKFLOW_ROOT.parent / "workflow-folders.json"
+        return self._workflow_library_root() / "workflow-folders.json"
 
     def _read_workflow_folders(self) -> list[dict[str, Any]]:
         path = self._workflow_folder_registry_path()
@@ -3320,12 +3392,13 @@ class LocalStore:
         return [dict(item) for item in records if isinstance(item, dict) and str(item.get("id") or "").strip()]
 
     def _write_workflow_folders(self, folders: list[dict[str, Any]]) -> None:
-        path = self._workflow_folder_registry_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps({"folders": folders}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        temporary.replace(path)
+        with self._workflow_library_lock():
+            path = self._workflow_folder_registry_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._atomic_temp_path(path)
+            temporary.write_text(json.dumps({"folders": folders}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            temporary.replace(path)
 
     def workflow_folders(self) -> list[dict[str, Any]]:
         """Return the persisted folders with current library membership counts."""
@@ -3363,52 +3436,55 @@ class LocalStore:
 
     def create_workflow_folder(self, name: str) -> dict[str, Any]:
         clean_name = self._clean_workflow_folder_name(name)
-        folders = self._read_workflow_folders()
-        if any(str(item.get("name") or "").strip().casefold() == clean_name.casefold() for item in folders):
-            raise RhCliError("WORKFLOW_FOLDER_EXISTS", f"文件夹已存在：{clean_name}")
-        timestamp = now_ms()
-        folder = {
-            "id": f"wff_{uuid.uuid4().hex[:12]}",
-            "name": clean_name,
-            "created_at": timestamp,
-            "updated_at": timestamp,
-        }
-        folders.append(folder)
-        self._write_workflow_folders(folders)
-        return {**folder, "workflow_count": 0}
+        with self._workflow_library_lock():
+            folders = self._read_workflow_folders()
+            if any(str(item.get("name") or "").strip().casefold() == clean_name.casefold() for item in folders):
+                raise RhCliError("WORKFLOW_FOLDER_EXISTS", f"文件夹已存在：{clean_name}")
+            timestamp = now_ms()
+            folder = {
+                "id": f"wff_{uuid.uuid4().hex[:12]}",
+                "name": clean_name,
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            }
+            folders.append(folder)
+            self._write_workflow_folders(folders)
+            return {**folder, "workflow_count": 0}
 
     def rename_workflow_folder(self, folder_id: str, name: str) -> dict[str, Any]:
         folder_id = str(folder_id or "").strip()
         clean_name = self._clean_workflow_folder_name(name)
-        folders = self._read_workflow_folders()
-        target = next((item for item in folders if str(item.get("id") or "") == folder_id), None)
-        if target is None:
-            raise RhCliError("WORKFLOW_FOLDER_NOT_FOUND", f"找不到文件夹：{folder_id}")
-        if any(
-            str(item.get("id") or "") != folder_id
-            and str(item.get("name") or "").strip().casefold() == clean_name.casefold()
-            for item in folders
-        ):
-            raise RhCliError("WORKFLOW_FOLDER_EXISTS", f"文件夹已存在：{clean_name}")
-        target["name"] = clean_name
-        target["updated_at"] = now_ms()
-        self._write_workflow_folders(folders)
-        return next(item for item in self.workflow_folders() if item["id"] == folder_id)
+        with self._workflow_library_lock():
+            folders = self._read_workflow_folders()
+            target = next((item for item in folders if str(item.get("id") or "") == folder_id), None)
+            if target is None:
+                raise RhCliError("WORKFLOW_FOLDER_NOT_FOUND", f"找不到文件夹：{folder_id}")
+            if any(
+                str(item.get("id") or "") != folder_id
+                and str(item.get("name") or "").strip().casefold() == clean_name.casefold()
+                for item in folders
+            ):
+                raise RhCliError("WORKFLOW_FOLDER_EXISTS", f"文件夹已存在：{clean_name}")
+            target["name"] = clean_name
+            target["updated_at"] = now_ms()
+            self._write_workflow_folders(folders)
+            return next(item for item in self.workflow_folders() if item["id"] == folder_id)
 
     def delete_workflow_folder(self, folder_id: str) -> None:
         folder_id = str(folder_id or "").strip()
-        folders = self._read_workflow_folders()
-        if not any(str(item.get("id") or "") == folder_id for item in folders):
-            raise RhCliError("WORKFLOW_FOLDER_NOT_FOUND", f"找不到文件夹：{folder_id}")
-        self._write_workflow_folders([item for item in folders if str(item.get("id") or "") != folder_id])
-        records = self._read_workflow_registry()
-        changed = False
-        for record in records:
-            if str(record.get("folder_id") or "") == folder_id:
-                record.pop("folder_id", None)
-                changed = True
-        if changed:
-            self._write_workflow_registry(records)
+        with self._workflow_library_lock():
+            folders = self._read_workflow_folders()
+            if not any(str(item.get("id") or "") == folder_id for item in folders):
+                raise RhCliError("WORKFLOW_FOLDER_NOT_FOUND", f"找不到文件夹：{folder_id}")
+            self._write_workflow_folders([item for item in folders if str(item.get("id") or "") != folder_id])
+            records = self._read_workflow_registry()
+            changed = False
+            for record in records:
+                if str(record.get("folder_id") or "") == folder_id:
+                    record.pop("folder_id", None)
+                    changed = True
+            if changed:
+                self._write_workflow_registry(records)
         data = self._read_json_file()
         if str(data.get("telegram_inbound_folder_id") or "").strip() == folder_id:
             data.pop("telegram_inbound_folder_id", None)
@@ -3424,29 +3500,30 @@ class LocalStore:
 
     def set_workflow_folder(self, workflow_id: str, folder_id: Any) -> dict[str, Any]:
         """Move a library workflow into a folder; an empty folder ID means unclassified."""
-        record = self.workflow_record(workflow_id)
-        folder_id = self._validate_workflow_folder_id(folder_id)
-        records = self._read_workflow_registry()
-        records = self._normalise_workflow_sort_orders(records)
-        target = next((item for item in records if str(item.get("id") or "") == str(record["id"])), None)
-        if target is None:
-            raise RhCliError("WORKFLOW_NOT_FOUND", f"找不到工作流：{workflow_id}")
-        previous_folder_id = str(target.get("folder_id") or "").strip()
-        if folder_id:
-            target["folder_id"] = folder_id
-        else:
-            target.pop("folder_id", None)
-        if folder_id != previous_folder_id:
-            siblings = [
-                item for item in records
-                if str(item.get("id") or "") != str(target.get("id") or "")
-                and str(item.get("folder_id") or "").strip() == folder_id
-            ]
-            target[WORKFLOW_SORT_ORDER_KEY] = max(
-                [int(item.get(WORKFLOW_SORT_ORDER_KEY) or 0) for item in siblings] + [-1]
-            ) + 1
-        self._write_workflow_registry(records)
-        return self.workflow_record(workflow_id)
+        with self._workflow_library_lock():
+            record = self.workflow_record(workflow_id)
+            folder_id = self._validate_workflow_folder_id(folder_id)
+            records = self._read_workflow_registry()
+            records = self._normalise_workflow_sort_orders(records)
+            target = next((item for item in records if str(item.get("id") or "") == str(record["id"])), None)
+            if target is None:
+                raise RhCliError("WORKFLOW_NOT_FOUND", f"找不到工作流：{workflow_id}")
+            previous_folder_id = str(target.get("folder_id") or "").strip()
+            if folder_id:
+                target["folder_id"] = folder_id
+            else:
+                target.pop("folder_id", None)
+            if folder_id != previous_folder_id:
+                siblings = [
+                    item for item in records
+                    if str(item.get("id") or "") != str(target.get("id") or "")
+                    and str(item.get("folder_id") or "").strip() == folder_id
+                ]
+                target[WORKFLOW_SORT_ORDER_KEY] = max(
+                    [int(item.get(WORKFLOW_SORT_ORDER_KEY) or 0) for item in siblings] + [-1]
+                ) + 1
+            self._write_workflow_registry(records)
+            return self.workflow_record(workflow_id)
 
     @staticmethod
     def _workflow_sort_order(value: Any) -> int | None:
@@ -3486,28 +3563,29 @@ class LocalStore:
 
     def reorder_workflows(self, folder_id: Any, workflow_ids: Any) -> list[dict[str, Any]]:
         """Persist the visible card order for one folder or the unclassified group."""
-        folder_id = self._validate_workflow_folder_id(folder_id)
-        if not isinstance(workflow_ids, list):
-            raise RhCliError("INVALID_WORKFLOW_ORDER", "工作流顺序必须是数组。")
-        ordered_ids = [str(item or "").strip() for item in workflow_ids]
-        if not ordered_ids or any(not item for item in ordered_ids) or len(set(ordered_ids)) != len(ordered_ids):
-            raise RhCliError("INVALID_WORKFLOW_ORDER", "工作流顺序包含无效或重复的 ID。")
-        records = self._normalise_workflow_sort_orders(self._read_workflow_registry())
-        candidates = {
-            str(item.get("id") or "")
-            for item in records
-            if str(item.get("source") or "") == "library"
-            and str(item.get("folder_id") or "").strip() == folder_id
-        }
-        if set(ordered_ids) != candidates:
-            raise RhCliError("INVALID_WORKFLOW_ORDER", "工作流顺序与当前文件夹内容不匹配。")
-        positions = {workflow_id: index for index, workflow_id in enumerate(ordered_ids)}
-        for item in records:
-            workflow_id = str(item.get("id") or "")
-            if workflow_id in positions:
-                item[WORKFLOW_SORT_ORDER_KEY] = positions[workflow_id]
-        self._write_workflow_registry(records)
-        return self.workflows()
+        with self._workflow_library_lock():
+            folder_id = self._validate_workflow_folder_id(folder_id)
+            if not isinstance(workflow_ids, list):
+                raise RhCliError("INVALID_WORKFLOW_ORDER", "工作流顺序必须是数组。")
+            ordered_ids = [str(item or "").strip() for item in workflow_ids]
+            if not ordered_ids or any(not item for item in ordered_ids) or len(set(ordered_ids)) != len(ordered_ids):
+                raise RhCliError("INVALID_WORKFLOW_ORDER", "工作流顺序包含无效或重复的 ID。")
+            records = self._normalise_workflow_sort_orders(self._read_workflow_registry())
+            candidates = {
+                str(item.get("id") or "")
+                for item in records
+                if str(item.get("source") or "") == "library"
+                and str(item.get("folder_id") or "").strip() == folder_id
+            }
+            if set(ordered_ids) != candidates:
+                raise RhCliError("INVALID_WORKFLOW_ORDER", "工作流顺序与当前文件夹内容不匹配。")
+            positions = {workflow_id: index for index, workflow_id in enumerate(ordered_ids)}
+            for item in records:
+                workflow_id = str(item.get("id") or "")
+                if workflow_id in positions:
+                    item[WORKFLOW_SORT_ORDER_KEY] = positions[workflow_id]
+            self._write_workflow_registry(records)
+            return self.workflows()
 
     @staticmethod
     def _workflow_local_id_from_path(path: Path) -> str:
@@ -3515,45 +3593,46 @@ class LocalStore:
         return match.group(1) if match else path.stem
 
     def _upsert_workflow_registry(self, record: dict[str, Any]) -> None:
-        records = self._normalise_workflow_sort_orders(self._read_workflow_registry())
-        existing = next(
-            (item for item in records if str(item.get("id") or "") == str(record.get("id") or "")),
-            None,
-        )
-        records = [item for item in records if str(item.get("id") or "") != str(record.get("id") or "")]
-        requested_order = self._workflow_sort_order(record.get(WORKFLOW_SORT_ORDER_KEY))
-        if requested_order is None and existing is not None:
-            requested_order = self._workflow_sort_order(existing.get(WORKFLOW_SORT_ORDER_KEY))
-        if requested_order is None:
-            requested_order = max(
-                [int(item.get(WORKFLOW_SORT_ORDER_KEY) or 0) for item in records] + [-1]
-            ) + 1
-        saved = {
-            "id": str(record.get("id") or ""),
-            "name": str(record.get("name") or "workflow.json"),
-            "workflow_file": self._workflow_relative_file(str(record.get("id") or "")),
-            "account_id": str(record.get("account_id") or ""),
-            "site": str(record.get("site") or ""),
-            "remote_workflow_id": str(record.get("remote_workflow_id") or ""),
-            "source_dir": str(record.get("source_dir") or ""),
-            "source": "library",
-            "created_at": int(record.get("created_at") or now_ms()),
-            "updated_at": int(record.get("updated_at") or now_ms()),
-            WORKFLOW_SORT_ORDER_KEY: requested_order,
-        }
-        if str(record.get("folder_id") or "").strip():
-            saved["folder_id"] = str(record.get("folder_id")).strip()
-        if isinstance(record.get("input_config"), dict):
-            saved["input_config"] = record["input_config"]
-        prompt_group_id = str(record.get("prompt_group_id") or "").strip()
-        prompt_group_name = str(record.get("prompt_group_name") or "").strip()
-        if prompt_group_id or bool(record.get("_package_prompt_group")):
-            saved["prompt_group_id"] = prompt_group_id
-            saved["prompt_group_file"] = self._workflow_relative_prompt_group_file(str(record.get("id") or ""))
-            if prompt_group_name:
-                saved["prompt_group_name"] = prompt_group_name
-        records.append(saved)
-        self._write_workflow_registry(records)
+        with self._workflow_library_lock():
+            records = self._normalise_workflow_sort_orders(self._read_workflow_registry())
+            existing = next(
+                (item for item in records if str(item.get("id") or "") == str(record.get("id") or "")),
+                None,
+            )
+            records = [item for item in records if str(item.get("id") or "") != str(record.get("id") or "")]
+            requested_order = self._workflow_sort_order(record.get(WORKFLOW_SORT_ORDER_KEY))
+            if requested_order is None and existing is not None:
+                requested_order = self._workflow_sort_order(existing.get(WORKFLOW_SORT_ORDER_KEY))
+            if requested_order is None:
+                requested_order = max(
+                    [int(item.get(WORKFLOW_SORT_ORDER_KEY) or 0) for item in records] + [-1]
+                ) + 1
+            saved = {
+                "id": str(record.get("id") or ""),
+                "name": str(record.get("name") or "workflow.json"),
+                "workflow_file": self._workflow_relative_file(str(record.get("id") or "")),
+                "account_id": str(record.get("account_id") or ""),
+                "site": str(record.get("site") or ""),
+                "remote_workflow_id": str(record.get("remote_workflow_id") or ""),
+                "source_dir": str(record.get("source_dir") or ""),
+                "source": "library",
+                "created_at": int(record.get("created_at") or now_ms()),
+                "updated_at": int(record.get("updated_at") or now_ms()),
+                WORKFLOW_SORT_ORDER_KEY: requested_order,
+            }
+            if str(record.get("folder_id") or "").strip():
+                saved["folder_id"] = str(record.get("folder_id")).strip()
+            if isinstance(record.get("input_config"), dict):
+                saved["input_config"] = record["input_config"]
+            prompt_group_id = str(record.get("prompt_group_id") or "").strip()
+            prompt_group_name = str(record.get("prompt_group_name") or "").strip()
+            if prompt_group_id or bool(record.get("_package_prompt_group")):
+                saved["prompt_group_id"] = prompt_group_id
+                saved["prompt_group_file"] = self._workflow_relative_prompt_group_file(str(record.get("id") or ""))
+                if prompt_group_name:
+                    saved["prompt_group_name"] = prompt_group_name
+            records.append(saved)
+            self._write_workflow_registry(records)
 
     @staticmethod
     def _normalise_workflow_prompt_group(value: Any) -> dict[str, Any] | None:
@@ -3615,7 +3694,7 @@ class LocalStore:
                     raise RhCliError("PROMPT_GROUP_DELETE_FAILED", f"删除工作流提示词组失败：{path.name}") from exc
                 return
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary = self._atomic_temp_path(path)
         temporary.write_text(json.dumps(group, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.chmod(temporary, 0o600)
         temporary.replace(path)
@@ -3679,30 +3758,31 @@ class LocalStore:
         clean_name = canonical_workflow_name(filename)
         path = self._workflow_file_path(workflow_id)
         if register:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(path.suffix + ".tmp")
-            temporary.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.chmod(temporary, 0o600)
-            temporary.replace(path)
-            record = {
-                "id": workflow_id,
-                "name": clean_name,
-                "account_id": account["id"] if account else "",
-                "site": account["site"] if account else "",
-                "remote_workflow_id": str(remote_workflow_id or "").strip() or analysis.get("remote_workflow_id", ""),
-                "source_dir": str(source_dir or "").strip(),
-                "created_at": now_ms(),
-                "updated_at": now_ms(),
-                "input_config": normalized_input_config,
-                "_package_prompt_group": True,
-            }
-            if self._workflow_sort_order(sort_order) is not None:
-                record[WORKFLOW_SORT_ORDER_KEY] = self._workflow_sort_order(sort_order)
-            if normalized_prompt_group:
-                record["prompt_group_id"] = normalized_prompt_group["id"]
-                record["prompt_group_name"] = normalized_prompt_group["name"]
-            self._upsert_workflow_registry(record)
-            self._write_workflow_prompt_group(workflow_id, normalized_prompt_group, keep_empty=True)
+            with self._workflow_library_lock():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = self._atomic_temp_path(path)
+                temporary.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.chmod(temporary, 0o600)
+                temporary.replace(path)
+                record = {
+                    "id": workflow_id,
+                    "name": clean_name,
+                    "account_id": account["id"] if account else "",
+                    "site": account["site"] if account else "",
+                    "remote_workflow_id": str(remote_workflow_id or "").strip() or analysis.get("remote_workflow_id", ""),
+                    "source_dir": str(source_dir or "").strip(),
+                    "created_at": now_ms(),
+                    "updated_at": now_ms(),
+                    "input_config": normalized_input_config,
+                    "_package_prompt_group": True,
+                }
+                if self._workflow_sort_order(sort_order) is not None:
+                    record[WORKFLOW_SORT_ORDER_KEY] = self._workflow_sort_order(sort_order)
+                if normalized_prompt_group:
+                    record["prompt_group_id"] = normalized_prompt_group["id"]
+                    record["prompt_group_name"] = normalized_prompt_group["name"]
+                self._upsert_workflow_registry(record)
+                self._write_workflow_prompt_group(workflow_id, normalized_prompt_group, keep_empty=True)
         return workflow_id, path, analysis
 
     def workflow_path(self, workflow_id: str) -> Path:
@@ -3977,13 +4057,17 @@ class LocalStore:
             workflow[WORKFLOW_META_KEY] = metadata
         else:
             workflow.pop(WORKFLOW_META_KEY, None)
-        source_path = self.workflow_path(workflow_id)
-        source_path.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        record["workflow_path"] = str(source_path)
-        self._upsert_workflow_registry(record)
-        if "prompt_group" in changes:
-            self._write_workflow_prompt_group(workflow_id, prompt_group)
-        return self.workflow_record(workflow_id)
+        with self._workflow_library_lock():
+            source_path = self.workflow_path(workflow_id)
+            temporary = self._atomic_temp_path(source_path)
+            temporary.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            temporary.replace(source_path)
+            record["workflow_path"] = str(source_path)
+            self._upsert_workflow_registry(record)
+            if "prompt_group" in changes:
+                self._write_workflow_prompt_group(workflow_id, prompt_group)
+            return self.workflow_record(workflow_id)
 
     def workflow_references(self, workflow_id: str) -> list[dict[str, str]]:
         """Return active configuration references to a library workflow.
@@ -4093,32 +4177,33 @@ class LocalStore:
         return self.workflow_references(old_id)
 
     def _delete_workflow_files(self, workflow_id: str, *, clear_references: bool = True) -> None:
-        record = self.workflow_record(workflow_id)
-        path = Path(record["workflow_path"])
-        if self._package_layout_enabled():
-            package_dir = self._workflow_package_dir(workflow_id)
+        with self._workflow_library_lock():
+            record = self.workflow_record(workflow_id)
+            path = Path(record["workflow_path"])
+            if self._package_layout_enabled():
+                package_dir = self._workflow_package_dir(workflow_id)
+                try:
+                    if package_dir.exists():
+                        shutil.rmtree(package_dir)
+                except OSError as exc:
+                    raise RhCliError("WORKFLOW_DELETE_FAILED", f"删除工作流包失败：{package_dir}") from exc
+            else:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise RhCliError("WORKFLOW_DELETE_FAILED", f"删除工作流失败：{path}") from exc
+                self._write_workflow_prompt_group(workflow_id, None)
+            entry_path = self._workflow_registry_entry_path(workflow_id)
             try:
-                if package_dir.exists():
-                    shutil.rmtree(package_dir)
-            except OSError as exc:
-                raise RhCliError("WORKFLOW_DELETE_FAILED", f"删除工作流包失败：{package_dir}") from exc
-        else:
-            try:
-                path.unlink()
+                entry_path.unlink()
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                raise RhCliError("WORKFLOW_DELETE_FAILED", f"删除工作流失败：{path}") from exc
-            self._write_workflow_prompt_group(workflow_id, None)
-        entry_path = self._workflow_registry_entry_path(workflow_id)
-        try:
-            entry_path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise RhCliError("WORKFLOW_REGISTRY_DELETE_FAILED", f"删除工作流登记文件失败：{entry_path.name}") from exc
-        records = [item for item in self._read_workflow_registry() if str(item.get("id") or "") != str(workflow_id)]
-        self._write_workflow_registry(records)
+                raise RhCliError("WORKFLOW_REGISTRY_DELETE_FAILED", f"删除工作流登记文件失败：{entry_path.name}") from exc
+            records = [item for item in self._read_workflow_registry() if str(item.get("id") or "") != str(workflow_id)]
+            self._write_workflow_registry(records)
         if not clear_references:
             return
         data = self._read_json_file()
@@ -8138,6 +8223,7 @@ def public_state(
             "current_account_id": current_account_id,
             "current_mode": "general" if current_account_id == GENERAL_ACCOUNT_ID else "account",
             "data_dir": str(DATA_ROOT),
+            "workflow_library_dir": str(WORKFLOW_ROOT.parent),
             "native_file_picker": native_file_picker_available(),
             "aliyun_translation": store.aliyun_translation_settings(),
             "aliyun_vision": store.aliyun_vision_settings(),
