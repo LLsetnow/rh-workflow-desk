@@ -18,9 +18,10 @@ function loadOutputs() {
     document: {
       getElementById(id) {
         if (!elements.has(id)) elements.set(id, {
-          innerHTML: "", textContent: "", disabled: false,
+          innerHTML: "", textContent: "", disabled: false, attributes: {},
           classList: { add() {}, remove() {}, toggle() {} },
-          setAttribute() {}, removeAttribute() {},
+          setAttribute(name, value) { this.attributes[name] = String(value); },
+          removeAttribute(name) { delete this.attributes[name]; },
         });
         return elements.get(id);
       },
@@ -37,7 +38,9 @@ function loadOutputs() {
     this.api = { state, caseMediaOutputs, oneStarOutputs, scopedOutputSummary, renderSummary,
       exportCaseOutputs, deleteOneStarOutputs, restoreOutputViewState, saveOutputViewState,
       outputViewStateKey, readOutputContext, formatVideoDuration, artifactDurationMarkup,
-      formatGenerationDuration, artifactGenerationDurationMarkup, filteredOutputs };
+      formatGenerationDuration, artifactGenerationDurationMarkup, filteredOutputs,
+      setOutputMultiSelectMode, toggleMultiOutput, toggleSelectAllOutputs, selectedMultiOutputItems,
+      syncMultiSelection };
   `.replace("this.api", "globalThis.api")), context);
   context.api.state.outputs = [
     { id: "a", project_id: "项目 A", kind: "file", display_type: "video", rating: 1, tags: ["案例"] },
@@ -237,4 +240,47 @@ test("deletion keeps other folders when navigation changes during the request", 
   finish({ ok: true, json: async () => ({ deleted: 1 }) });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(Array.from(api.state.outputs, item => item.id), ["b", "u", "keep"]);
+});
+
+test("multi-select select-all button toggles all filtered outputs and updates toolbar state", () => {
+  const { api, elements } = loadOutputs();
+  api.state.projectId = "项目 A";
+  api.setOutputMultiSelectMode(true);
+
+  const selectAllButton = elements.get("selectAllOutputs");
+  assert.equal(selectAllButton.disabled, false);
+  assert.equal(selectAllButton.textContent, "全选");
+  assert.equal(selectAllButton.attributes["aria-pressed"], "false");
+  assert.equal(elements.get("uploadSelectedOutputs").disabled, true);
+  assert.equal(elements.get("moveSelectedOutputs").disabled, true);
+  assert.equal(elements.get("deleteSelectedOutputs").disabled, true);
+
+  api.toggleSelectAllOutputs();
+  assert.deepEqual(Array.from(api.selectedMultiOutputItems(), item => item.id), ["a", "keep"]);
+  assert.equal(selectAllButton.textContent, "取消全选");
+  assert.equal(selectAllButton.attributes["aria-pressed"], "true");
+  assert.equal(elements.get("uploadSelectedOutputs").disabled, false);
+  assert.equal(elements.get("moveSelectedOutputs").disabled, false);
+  assert.equal(elements.get("deleteSelectedOutputs").disabled, false);
+
+  api.toggleMultiOutput(api.state.outputs[0]);
+  assert.deepEqual(Array.from(api.selectedMultiOutputItems(), item => item.id), ["keep"]);
+  assert.equal(selectAllButton.textContent, "全选");
+  assert.equal(selectAllButton.attributes["aria-pressed"], "false");
+
+  api.toggleSelectAllOutputs();
+  assert.deepEqual(Array.from(api.selectedMultiOutputItems(), item => item.id), ["a", "keep"]);
+  assert.equal(selectAllButton.textContent, "取消全选");
+
+  api.toggleSelectAllOutputs();
+  assert.deepEqual(Array.from(api.selectedMultiOutputItems(), item => item.id), []);
+  assert.equal(selectAllButton.textContent, "全选");
+  assert.equal(selectAllButton.attributes["aria-pressed"], "false");
+  assert.equal(elements.get("uploadSelectedOutputs").disabled, true);
+
+  api.state.search = "不存在的文件";
+  api.syncMultiSelection();
+  assert.equal(selectAllButton.disabled, true);
+  assert.equal(selectAllButton.textContent, "全选");
+  assert.equal(selectAllButton.attributes["aria-pressed"], "false");
 });

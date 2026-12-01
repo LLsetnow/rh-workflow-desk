@@ -1140,17 +1140,44 @@
       return true;
     });
   }
+  function allFilteredOutputsSelected(items) {
+    var list = Array.isArray(items) ? items : filteredOutputs();
+    return Boolean(list.length) && list.every(function (item) {
+      return Boolean(multiSelectedArtifactIds[outputActionKey(item)]);
+    });
+  }
   function syncMultiSelection() {
     document.querySelectorAll("#outputGrid .artifact-card").forEach(function (card) {
       var item = artifactById(card.dataset.artifactId);
       var active = outputMultiSelectMode && Boolean(item && multiSelectedArtifactIds[outputActionKey(item)]);
       card.classList.toggle("is-multi-selected", active);
+      if (outputMultiSelectMode) card.setAttribute("aria-selected", active ? "true" : "false");
     });
+    var visibleOutputs = filteredOutputs();
+    var allSelected = outputMultiSelectMode && allFilteredOutputsSelected(visibleOutputs);
+    var selectAllButton = $("selectAllOutputs");
+    if (selectAllButton) {
+      selectAllButton.disabled = !visibleOutputs.length;
+      selectAllButton.textContent = allSelected ? "取消全选" : "全选";
+      selectAllButton.setAttribute("aria-pressed", allSelected ? "true" : "false");
+    }
     var count = selectedMultiOutputItems().length;
     ["uploadSelectedOutputs", "moveSelectedOutputs", "deleteSelectedOutputs"].forEach(function (id) {
       var button = $(id);
       if (button) button.disabled = !count;
     });
+  }
+  function toggleSelectAllOutputs() {
+    if (!outputMultiSelectMode) return;
+    var items = filteredOutputs();
+    if (!items.length) return;
+    var shouldSelect = !allFilteredOutputsSelected(items);
+    items.forEach(function (item) {
+      var key = outputActionKey(item);
+      if (shouldSelect) multiSelectedArtifactIds[key] = true;
+      else delete multiSelectedArtifactIds[key];
+    });
+    syncMultiSelection();
   }
   function toggleMultiOutput(item) {
     if (!item) return;
@@ -2454,6 +2481,7 @@
     $("deleteOneStarOutputs").addEventListener("click", deleteOneStarOutputs);
     $("toggleOutputMultiSelect").addEventListener("click", function () { setOutputMultiSelectMode(true); });
     $("cancelOutputMultiSelect").addEventListener("click", function () { setOutputMultiSelectMode(false); });
+    $("selectAllOutputs").addEventListener("click", toggleSelectAllOutputs);
     $("uploadSelectedOutputs").addEventListener("click", uploadSelectedOutputs);
     $("moveSelectedOutputs").addEventListener("click", function () {
       var items = selectedMultiOutputItems();

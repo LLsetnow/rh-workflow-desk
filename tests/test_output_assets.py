@@ -114,12 +114,15 @@ def test_output_library_supports_multi_select_actions_and_purple_outline():
     assert 'id="outputToolbarDefaultActions"' in page
     assert 'id="outputToolbarMultiActions"' in page
     assert 'id="cancelOutputMultiSelect"' in page
+    assert 'id="selectAllOutputs"' in page
     assert 'id="uploadSelectedOutputs"' in page
     assert 'id="moveSelectedOutputs"' in page
     assert 'id="deleteSelectedOutputs"' in page
     assert 'href="/outputs/compare">内容对比</a>' in page
     assert "outputMultiSelectMode" in script
     assert "toggleMultiOutput" in script
+    assert "toggleSelectAllOutputs" in script
+    assert "allFilteredOutputsSelected" in script
     assert "setOutputMultiSelectMode" in script
     assert '"/api/outputs/selected"' in script
     assert "output_keys: keys" in script
