@@ -601,7 +601,8 @@
     appState.workflow = savedWorkflow.data;
     appState.workflowName = canonicalWorkflowName(savedWorkflow.name || "workflow_api.json");
     appState.workflowSourceDir = String(savedWorkflow.sourceDir || "");
-    appState.workflowAccountId = String(savedWorkflow.accountId || "").trim();
+    var savedWorkflowAccountId = String(savedWorkflow.accountId || "").trim();
+    appState.workflowAccountId = savedWorkflowAccountId === "__general__" ? "" : savedWorkflowAccountId;
     appState.workflowInputConfig = savedWorkflow.inputConfig && typeof savedWorkflow.inputConfig === "object" ? savedWorkflow.inputConfig : null;
     appState.analysis = effectiveWorkflowAnalysis(savedWorkflow.analysis, appState.workflowInputConfig, appState.workflow);
     // The restored JSON is sent as the current workflow so edits made before
@@ -2163,7 +2164,8 @@
       setRemoteWorkflowId(data.remote_workflow_id || (data.analysis && data.analysis.remote_workflow_id) || "");
       appState.workflow = result.workflow;
       appState.workflowName = canonicalWorkflowName(file.name);
-      appState.workflowAccountId = String(data.account_id || appState.currentAccountId || "").trim();
+      var fallbackAccountId = appState.currentAccountId === "__general__" ? "" : appState.currentAccountId;
+      appState.workflowAccountId = String(data.account_id || fallbackAccountId || "").trim();
       appState.workflowInputConfig = null;
       appState.workflowDirty = false;
       appState.analysis = data.analysis;
@@ -2213,9 +2215,14 @@
       appState.workflowInputConfig = data.input_config && typeof data.input_config === "object" ? data.input_config : (savedTask.input_config || null);
       var taskAccountId = String(savedTask.account_id || "").trim();
       var savedWorkflowMetadata = data.workflow && data.workflow.__rh_meta__ && typeof data.workflow.__rh_meta__ === "object" ? data.workflow.__rh_meta__ : {};
-      appState.workflowAccountId = taskAccountId === "__general__"
-        ? String(savedWorkflowMetadata.accountId || savedWorkflowMetadata.account_id || "").trim()
-        : taskAccountId;
+      var resolvedTaskAccountId = taskAccountId === "__general__" ? "" : taskAccountId;
+      appState.workflowAccountId = String(
+        resolvedTaskAccountId ||
+        data.workflow_account_id ||
+        savedWorkflowMetadata.accountId ||
+        savedWorkflowMetadata.account_id ||
+        ""
+      ).trim();
       appState.workflowDirty = false;
       appState.analysis = effectiveWorkflowAnalysis(data.analysis || {}, appState.workflowInputConfig, appState.workflow);
       appState.analysis.input_catalog = Array.isArray(data.input_catalog) ? data.input_catalog : (Array.isArray(data.analysis && data.analysis.input_catalog) ? data.analysis.input_catalog : []);
@@ -3205,7 +3212,7 @@
     var values = collectInputs();
     var metadata = {};
     if (currentRemoteWorkflowId) metadata.workflowId = currentRemoteWorkflowId;
-    if (appState.workflowAccountId) metadata.accountId = appState.workflowAccountId;
+    if (appState.workflowAccountId && appState.workflowAccountId !== "__general__") metadata.accountId = appState.workflowAccountId;
     if (Object.keys(metadata).length) workflow.__rh_meta__ = metadata;
     var changes = 0;
     [values.files, values.prompts].forEach(function (group) {
@@ -3518,7 +3525,7 @@
       workflow_id: appState.workflowId,
       workflow: workflowPayload,
       workflow_name: appState.workflowName,
-      workflow_account_id: appState.workflowAccountId || null,
+      workflow_account_id: (appState.workflowAccountId && appState.workflowAccountId !== "__general__") ? appState.workflowAccountId : null,
       workflow_input_config: appState.workflowInputConfig,
       remote_workflow_id: useComfyui ? "" : currentRemoteWorkflowId,
       execution_target: currentExecutionTarget(),

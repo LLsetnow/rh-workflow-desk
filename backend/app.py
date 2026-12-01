@@ -614,6 +614,18 @@ def remote_workflow_id(workflow: dict[str, Any]) -> str:
     return str(value or "").strip()
 
 
+def normalize_bound_account_id(value: Any) -> str:
+    account_id = str(value or "").strip()
+    if account_id in {"", GENERAL_ACCOUNT_ID, UNBOUND_ACCOUNT_ID}:
+        return ""
+    return account_id
+
+
+def normalize_site(value: Any) -> str:
+    site = str(value or "").strip().lower()
+    return site if site in {"cn", "ai"} else ""
+
+
 def workflow_nodes(workflow: dict[str, Any]) -> dict[str, Any]:
     """Return only ComfyUI nodes, excluding RH Workflow Desk metadata."""
     return {node_id: node for node_id, node in workflow.items() if node_id != WORKFLOW_META_KEY}
@@ -3421,7 +3433,21 @@ class LocalStore:
         if not workflow_id:
             return ""
         record = next((item for item in self._read_workflow_registry() if str(item.get("id") or "") == workflow_id), None)
-        return str(record.get("account_id") or "").strip() if record else ""
+        return normalize_bound_account_id(record.get("account_id")) if record else ""
+
+    def workflow_site(self, workflow_id: str) -> str:
+        workflow_id = str(workflow_id or "").strip()
+        if not workflow_id:
+            return ""
+        record = next((item for item in self._read_workflow_registry() if str(item.get("id") or "") == workflow_id), None)
+        if not record:
+            return ""
+        account_id = normalize_bound_account_id(record.get("account_id"))
+        if account_id:
+            account = self.get_account(account_id)
+            if account and normalize_site(account.get("site")):
+                return normalize_site(account.get("site"))
+        return normalize_site(record.get("site"))
 
     def workflow_detail(self, workflow_id: str) -> dict[str, Any]:
         record = self.workflow_record(workflow_id)
@@ -4449,11 +4475,26 @@ class LocalStore:
             self.update_task(task_id, **task_changes)
             task = self.task(task_id) or task
         replay_input_config = task_replay_input_config(workflow, task.get("input_config"))
+        workflow_meta = workflow.get(WORKFLOW_META_KEY)
+        workflow_meta = workflow_meta if isinstance(workflow_meta, dict) else {}
+        resolved_workflow_account_id = (
+            normalize_bound_account_id(task.get("account_id"))
+            or self.workflow_account_id(saved_workflow_id)
+            or normalize_bound_account_id(workflow_meta.get("accountId") or workflow_meta.get("account_id"))
+        )
+        resolved_account = self.get_account(resolved_workflow_account_id) if resolved_workflow_account_id else None
+        resolved_workflow_site = normalize_site(
+            (resolved_account.get("site") if resolved_account else "")
+            or self.workflow_site(saved_workflow_id)
+            or workflow_meta.get("site")
+        )
         return {
             "workflow_id": saved_workflow_id,
             "filename": task.get("workflow_name") or workflow_path.name,
             "workflow_path": str(workflow_path),
             "workflow": workflow,
+            "workflow_account_id": resolved_workflow_account_id,
+            "workflow_site": resolved_workflow_site,
             "analysis": configured_workflow_analysis(workflow, replay_input_config),
             "input_catalog": workflow_input_catalog(workflow),
             "input_config": replay_input_config,
@@ -6560,24 +6601,50 @@ class TaskManager:
         selected_key = self.store.get_key(key_id) if key_id else None
         if key_id and not selected_key:
             raise RhCliError("KEY_NOT_FOUND", "指定的 API Key 不存在。")
-        selected_key_account_id = str(selected_key.get("account_id") or "").strip() if selected_key else ""
+        selected_key_account_id = normalize_bound_account_id(selected_key.get("account_id")) if selected_key else ""
+        selected_key_site = normalize_site(selected_key.get("site")) if selected_key else ""
         account_restricted = not comfyui_url and not force_workflow_account and current_account_id not in {"", GENERAL_ACCOUNT_ID}
         if key_id and account_restricted and selected_key_account_id != current_account_id:
             raise RhCliError("KEY_ACCOUNT_MISMATCH", "所选 API Key 不属于当前使用账号，请切换账号或重新选择 API Key。")
-        bound_workflow_account_id = str(workflow_account_id or "").strip()
-        if not bound_workflow_account_id:
-            bound_workflow_account_id = self.store.workflow_account_id(workflow_id)
-        if not bound_workflow_account_id:
-            metadata = workflow.get(WORKFLOW_META_KEY)
-            if isinstance(metadata, dict):
-                bound_workflow_account_id = str(metadata.get("accountId") or metadata.get("account_id") or "").strip()
-        if bound_workflow_account_id and account_restricted and bound_workflow_account_id != current_account_id:
-            raise RhCliError("WORKFLOW_ACCOUNT_MISMATCH", "当前工作流属于其他账号，请切换到对应账号后再提交。")
         library_record = None
         try:
             library_record = self.store.workflow_record(workflow_id)
         except RhCliError:
             library_record = None
+        metadata = workflow.get(WORKFLOW_META_KEY)
+        metadata = metadata if isinstance(metadata, dict) else {}
+        bound_workflow_account_id = normalize_bound_account_id(workflow_account_id)
+        if not bound_workflow_account_id and library_record:
+            bound_workflow_account_id = normalize_bound_account_id(library_record.get("account_id"))
+        if not bound_workflow_account_id:
+            bound_workflow_account_id = self.store.workflow_account_id(workflow_id)
+        if not bound_workflow_account_id:
+            bound_workflow_account_id = normalize_bound_account_id(
+                metadata.get("accountId") or metadata.get("account_id")
+            )
+        bound_workflow_account = self.store.get_account(bound_workflow_account_id) if bound_workflow_account_id else None
+        bound_workflow_site = normalize_site(
+            (bound_workflow_account.get("site") if bound_workflow_account else "")
+            or (library_record.get("site") if library_record else "")
+            or self.store.workflow_site(workflow_id)
+            or metadata.get("site")
+        )
+        if bound_workflow_account_id and account_restricted and bound_workflow_account_id != current_account_id:
+            raise RhCliError("WORKFLOW_ACCOUNT_MISMATCH", "当前工作流属于其他账号，请切换到对应账号后再提交。")
+        if not comfyui_url:
+            if account_restricted:
+                current_account = self.store.get_account(current_account_id)
+                current_account_site = normalize_site(current_account.get("site") if current_account else "")
+                if bound_workflow_site and current_account_site and bound_workflow_site != current_account_site:
+                    raise RhCliError(
+                        "WORKFLOW_SITE_MISMATCH",
+                        f"当前工作流属于 {bound_workflow_site} 站，与当前账号站点（{current_account_site}）不一致，请切换到对应站点账号后再提交。",
+                    )
+            elif selected_key and bound_workflow_site and selected_key_site and selected_key_site != bound_workflow_site:
+                raise RhCliError(
+                    "KEY_SITE_MISMATCH",
+                    f"所选 API Key（{selected_key['name']} · {selected_key_site}）与工作流所属站点（{bound_workflow_site}）不一致，请改用 {bound_workflow_site} 站 API Key。",
+                )
         registered_workflow_id = str(library_record.get("id") or "").strip() if library_record else ""
         saved_input_config = workflow_input_config
         if saved_input_config is None and library_record:
@@ -6594,6 +6661,49 @@ class TaskManager:
             _validate_api_workflow(workflow_nodes(workflow))
         elif not remote_id:
             raise RhCliError("MISSING_WORKFLOW_ID", "请填写 RunningHub workflowId 后再提交。")
+        if (
+            not comfyui_url
+            and not account_restricted
+            and current_account_id == GENERAL_ACCOUNT_ID
+            and not selected_key
+            and not force_workflow_account
+        ):
+            all_keys = self.store.keys()
+            if all_keys:
+                if bound_workflow_account_id and bound_workflow_account:
+                    account_keys = [
+                        item
+                        for item in all_keys
+                        if normalize_bound_account_id(item.get("account_id")) == bound_workflow_account_id
+                    ]
+                    if not account_keys:
+                        site_suffix = f"（{bound_workflow_site} 站）" if bound_workflow_site else ""
+                        raise RhCliError(
+                            "NO_MATCHING_ACCOUNT_KEY",
+                            f"该工作流绑定在账号「{bound_workflow_account['name']}」{site_suffix}，但本地尚未配置该账号的 API Key，请先添加对应 API Key。",
+                        )
+                elif bound_workflow_site:
+                    site_keys = [
+                        item
+                        for item in all_keys
+                        if normalize_site(item.get("site")) == bound_workflow_site
+                    ]
+                    if not site_keys:
+                        raise RhCliError(
+                            "NO_MATCHING_SITE_KEY",
+                            f"该工作流属于 {bound_workflow_site} 站，但本地尚未配置 {bound_workflow_site} 站 API Key，请先添加后再提交。",
+                        )
+                else:
+                    configured_sites = {
+                        normalize_site(item.get("site"))
+                        for item in all_keys
+                        if normalize_site(item.get("site"))
+                    }
+                    if len(configured_sites) > 1:
+                        raise RhCliError(
+                            "WORKFLOW_SITE_AMBIGUOUS",
+                            "当前处于通用模式，且该工作流未绑定账号或站点，无法判断 workflowId 属于国内站（cn）还是国际站（ai）。请切换到对应账号、为工作流绑定账号，或手动指定 API Key。",
+                        )
         normalized_bypassed_nodes = normalize_bypassed_nodes(workflow, bypassed_nodes)
         bypassed_set = set(normalized_bypassed_nodes)
         normalized_random_noise = normalize_random_noise_inputs(workflow, random_noise)
@@ -6659,6 +6769,19 @@ class TaskManager:
             task_workflow_name = "workflow_api.json"
         if not task_workflow_name:
             task_workflow_name = workflow_name_from_path(workflow_path, workflow_id)
+        if comfyui_url:
+            task_account_id = ""
+        elif force_workflow_account:
+            task_account_id = bound_workflow_account_id
+        elif account_restricted:
+            task_account_id = current_account_id
+        else:
+            task_account_id = (
+                selected_key_account_id
+                or (bound_workflow_account_id if bound_workflow_account else "")
+                or current_account_id
+                or bound_workflow_account_id
+            )
         task = {
             "id": task_id,
             "created_at": now_ms(),
@@ -6678,9 +6801,7 @@ class TaskManager:
             "random_noise": normalized_random_noise,
             "resolution": normalized_resolution,
             "key_id": key_id or None,
-            "account_id": "" if comfyui_url else (
-                bound_workflow_account_id if force_workflow_account else current_account_id or selected_key_account_id or bound_workflow_account_id
-            ),
+            "account_id": task_account_id,
             "instance_type": instance_type,
             "output_prefix": output_prefix,
             "project_id": normalized_project["id"],
@@ -6705,10 +6826,18 @@ class TaskManager:
         apply_random_noise_inputs(snapshot_workflow, active_random_noise)
         apply_resolution_inputs(snapshot_workflow, active_resolution)
         h3_length_clamp_nodes = _clamp_h3_reference_length(snapshot_workflow)
-        if task.get("account_id") and task.get("account_id") != GENERAL_ACCOUNT_ID:
+        snapshot_account_id = normalize_bound_account_id(task.get("account_id"))
+        snapshot_site = bound_workflow_site or selected_key_site
+        if snapshot_account_id and not snapshot_site:
+            snapshot_account = self.store.get_account(snapshot_account_id)
+            snapshot_site = normalize_site(snapshot_account.get("site") if snapshot_account else "")
+        if snapshot_account_id or snapshot_site:
             metadata = snapshot_workflow.get(WORKFLOW_META_KEY)
             metadata = dict(metadata) if isinstance(metadata, dict) else {}
-            metadata["accountId"] = str(task["account_id"])
+            if snapshot_account_id:
+                metadata["accountId"] = snapshot_account_id
+            if snapshot_site:
+                metadata["site"] = snapshot_site
             snapshot_workflow[WORKFLOW_META_KEY] = metadata
         snapshot_path = self.store.save_task_workflow_snapshot(task, snapshot_workflow)
         task["workflow_snapshot_path"] = str(snapshot_path)
@@ -6833,14 +6962,50 @@ class TaskManager:
             self._log_stage(task["id"], "dispatch", f"已选择 {record['name']}，开始{'恢复轮询' if recovery else '执行'}")
             self._executor.submit(self._run_task, task["id"], record, event, recovery, automatic_dispatch)
 
-    @staticmethod
-    def _keys_for_task(task: dict[str, Any], keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        account_id = str(task.get("account_id") or "").strip()
-        if account_id == GENERAL_ACCOUNT_ID:
-            return keys
-        if not account_id:
-            return keys
-        return [item for item in keys if str(item.get("account_id") or "").strip() == account_id]
+    def _task_target_site(self, task: dict[str, Any]) -> str:
+        account_id = normalize_bound_account_id(task.get("account_id"))
+        if account_id:
+            account = self.store.get_account(account_id)
+            if account and normalize_site(account.get("site")):
+                return normalize_site(account.get("site"))
+        direct_site = normalize_site(task.get("workflow_site"))
+        if direct_site:
+            return direct_site
+        registered_workflow_id = str(task.get("registered_workflow_id") or "").strip()
+        if registered_workflow_id:
+            site = self.store.workflow_site(registered_workflow_id)
+            if site:
+                return site
+        snapshot_path = str(task.get("workflow_snapshot_path") or "").strip()
+        if snapshot_path:
+            path = Path(snapshot_path)
+            if path.is_file():
+                try:
+                    snapshot = json.loads(path.read_text(encoding="utf-8"))
+                    metadata = snapshot.get(WORKFLOW_META_KEY) if isinstance(snapshot, dict) else None
+                    if isinstance(metadata, dict):
+                        site = normalize_site(metadata.get("site"))
+                        if site:
+                            return site
+                        meta_account_id = normalize_bound_account_id(
+                            metadata.get("accountId") or metadata.get("account_id")
+                        )
+                        if meta_account_id:
+                            account = self.store.get_account(meta_account_id)
+                            if account and normalize_site(account.get("site")):
+                                return normalize_site(account.get("site"))
+                except (OSError, ValueError):
+                    pass
+        return ""
+
+    def _keys_for_task(self, task: dict[str, Any], keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        account_id = normalize_bound_account_id(task.get("account_id"))
+        if account_id:
+            return [item for item in keys if normalize_bound_account_id(item.get("account_id")) == account_id]
+        target_site = self._task_target_site(task)
+        if target_site:
+            return [item for item in keys if normalize_site(item.get("site")) == target_site]
+        return keys
 
     def _remote_queue_state_blocks_dispatch(
         self,
@@ -6933,6 +7098,17 @@ class TaskManager:
         ]
         if remote_queue_labels:
             return "本地等待队列 · RunningHub 远程队列繁忙（" + "，".join(remote_queue_labels) + "）"
+        if not keys:
+            account_id = normalize_bound_account_id(task.get("account_id"))
+            if account_id:
+                account = self.store.get_account(account_id)
+                if account:
+                    site = normalize_site(account.get("site"))
+                    site_label = f"（{site} 站）" if site else ""
+                    return f"本地等待队列 · 账号「{account['name']}」{site_label}暂无可用 API Key"
+            target_site = self._task_target_site(task)
+            if target_site:
+                return f"本地等待队列 · {target_site} 站暂无可用 API Key"
         strategy = self.store.api_key_strategy()
         labels = {
             "personal_only": "个人 API Key",
@@ -6954,8 +7130,11 @@ class TaskManager:
                 candidate = records.get(task["key_id"])
                 if not candidate or candidate.get("status") != "ready":
                     return None
-                account_id = str(task.get("account_id") or "").strip()
-                if account_id and str(candidate.get("account_id") or "").strip() != account_id:
+                account_id = normalize_bound_account_id(task.get("account_id"))
+                if account_id and normalize_bound_account_id(candidate.get("account_id")) != account_id:
+                    return None
+                target_site = self._task_target_site(task)
+                if target_site and normalize_site(candidate.get("site")) != target_site:
                     return None
                 if self._remote_queue_state_blocks_dispatch(
                     candidate,
@@ -6972,6 +7151,15 @@ class TaskManager:
                 candidates,
                 key=lambda item: (self._active_count_for_key(item["id"]), item.get("created_at", 0)),
             )
+
+    @staticmethod
+    def _is_workflow_not_exists(exc: RhCliError) -> bool:
+        if exc.code != "SUBMIT_FAILED":
+            return False
+        detail = exc.detail
+        if isinstance(detail, dict) and str(detail.get("code") or "").strip() == "380":
+            return True
+        return "workflow not exists" in str(exc.message or "").lower()
 
     @staticmethod
     def _is_remote_805(exc: RhCliError) -> bool:
@@ -7264,7 +7452,7 @@ class TaskManager:
                     self._log_stage(
                         task_id,
                         "submit",
-                        f"正在提交完整 API 工作流（workflowId：{remote_id_value}，机型：{submit_instance_type}）",
+                        f"正在提交完整 API 工作流（workflowId：{remote_id_value}，站点：{key['site']}，Key：{key['name']}，机型：{submit_instance_type}）",
                     )
                     try:
                         remote_id = _submit(
@@ -7362,6 +7550,12 @@ class TaskManager:
                             retry_805_count,
                         ) if self._is_remote_805(exc) else None
                         if next_instance_type is None:
+                            if self._is_workflow_not_exists(exc):
+                                raise RhCliError(
+                                    "SUBMIT_FAILED",
+                                    f"任务提交失败：workflow not exists（workflowId：{remote_id_value}，当前使用 {key['name']} / {key['site']} 站，请确认该 workflowId 属于 {key['site']} 站且未被删除）",
+                                    detail=exc.detail,
+                                ) from exc
                             raise
                         retry_805_count += 1
                         previous_instance_type = submit_instance_type

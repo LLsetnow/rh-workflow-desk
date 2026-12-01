@@ -4746,3 +4746,252 @@ def test_comfyui_submission_recovers_on_original_server(tmp_path, monkeypatch):
         manager.close()
         manager._executor.shutdown(wait=True)
         store.close()
+
+
+def test_general_mode_auto_routes_workflow_to_bound_account_and_blocks_cross_site_key(tmp_path, monkeypatch):
+    _configure_web_paths(tmp_path, monkeypatch)
+    store = web_app.LocalStore()
+    manager = web_app.TaskManager(store)
+    monkeypatch.setattr(manager, "_dispatch_once", lambda: None)
+    try:
+        account_172 = store.add_account("172", "cn")
+        account_akai = store.add_account("akai", "ai")
+        store.save_keys(
+            [
+                {**_saved_key(), "id": "key_cn", "name": "cn-rh", "site": "cn", "account_id": account_172["id"]},
+                {**_saved_key(), "id": "key_ai", "name": "ai-rh", "site": "ai", "account_id": account_akai["id"]},
+            ]
+        )
+        wf_id, _, _ = store.save_workflow(
+            "akai_video_api.json",
+            json.dumps({"1": {"class_type": "SaveImage", "inputs": {}}}),
+            account_id=account_akai["id"],
+            remote_workflow_id="2125908760790368258",
+            register=True,
+        )
+        store.set_current_account(web_app.GENERAL_ACCOUNT_ID)
+
+        auto_task = manager.submit_task(
+            wf_id,
+            {},
+            {},
+            None,
+            str(tmp_path / "outputs"),
+            remote_workflow_id="2125908760790368258",
+            execution_target="runninghub",
+        )
+        assert auto_task["account_id"] == account_akai["id"]
+        assert [item["name"] for item in manager._keys_for_task(auto_task, store.keys())] == ["ai-rh"]
+
+        with pytest.raises(RhCliError) as excinfo:
+            manager.submit_task(
+                wf_id,
+                {},
+                {},
+                "key_cn",
+                str(tmp_path / "outputs"),
+                remote_workflow_id="2125908760790368258",
+                execution_target="runninghub",
+            )
+        assert excinfo.value.code == "KEY_SITE_MISMATCH"
+
+        explicit_task = manager.submit_task(
+            wf_id,
+            {},
+            {},
+            "key_ai",
+            str(tmp_path / "outputs"),
+            remote_workflow_id="2125908760790368258",
+            execution_target="runninghub",
+        )
+        records = {item["id"]: item for item in store.keys()}
+        selected = manager._select_key(explicit_task, manager._keys_for_task(explicit_task, store.keys()), records)
+        assert selected is not None
+        assert selected["id"] == "key_ai"
+    finally:
+        manager.close()
+        store.close()
+
+
+def test_general_mode_rejects_ambiguous_unbound_workflow_across_multiple_sites(tmp_path, monkeypatch):
+    _configure_web_paths(tmp_path, monkeypatch)
+    store = web_app.LocalStore()
+    manager = web_app.TaskManager(store)
+    monkeypatch.setattr(manager, "_dispatch_once", lambda: None)
+    try:
+        account_172 = store.add_account("172", "cn")
+        account_akai = store.add_account("akai", "ai")
+        store.save_keys(
+            [
+                {**_saved_key(), "id": "key_cn", "name": "cn-rh", "site": "cn", "account_id": account_172["id"]},
+                {**_saved_key(), "id": "key_ai", "name": "ai-rh", "site": "ai", "account_id": account_akai["id"]},
+            ]
+        )
+        store.set_current_account(web_app.GENERAL_ACCOUNT_ID)
+        raw_workflow = {"1": {"class_type": "SaveImage", "inputs": {}}}
+
+        with pytest.raises(RhCliError) as excinfo:
+            manager.submit_task(
+                "",
+                {},
+                {},
+                None,
+                str(tmp_path / "outputs"),
+                remote_workflow_id="2125908760790368258",
+                workflow_data=raw_workflow,
+                execution_target="runninghub",
+            )
+        assert excinfo.value.code == "WORKFLOW_SITE_AMBIGUOUS"
+
+        explicit_task = manager.submit_task(
+            "",
+            {},
+            {},
+            "key_ai",
+            str(tmp_path / "outputs"),
+            remote_workflow_id="2125908760790368258",
+            workflow_data=raw_workflow,
+            execution_target="runninghub",
+        )
+        assert explicit_task["account_id"] == account_akai["id"]
+        records = {item["id"]: item for item in store.keys()}
+        selected = manager._select_key(explicit_task, manager._keys_for_task(explicit_task, store.keys()), records)
+        assert selected is not None
+        assert selected["id"] == "key_ai"
+    finally:
+        manager.close()
+        store.close()
+
+
+def test_general_mode_rejects_bound_workflow_without_matching_account_key(tmp_path, monkeypatch):
+    _configure_web_paths(tmp_path, monkeypatch)
+    store = web_app.LocalStore()
+    manager = web_app.TaskManager(store)
+    monkeypatch.setattr(manager, "_dispatch_once", lambda: None)
+    try:
+        account_172 = store.add_account("172", "cn")
+        account_akai = store.add_account("akai", "ai")
+        store.save_keys(
+            [
+                {**_saved_key(), "id": "key_cn", "name": "cn-rh", "site": "cn", "account_id": account_172["id"]},
+            ]
+        )
+        wf_id, _, _ = store.save_workflow(
+            "akai_only_api.json",
+            json.dumps({"1": {"class_type": "SaveImage", "inputs": {}}}),
+            account_id=account_akai["id"],
+            remote_workflow_id="2125908760790368258",
+            register=True,
+        )
+        store.set_current_account(web_app.GENERAL_ACCOUNT_ID)
+
+        with pytest.raises(RhCliError) as excinfo:
+            manager.submit_task(
+                wf_id,
+                {},
+                {},
+                None,
+                str(tmp_path / "outputs"),
+                remote_workflow_id="2125908760790368258",
+                execution_target="runninghub",
+            )
+        assert excinfo.value.code == "NO_MATCHING_ACCOUNT_KEY"
+    finally:
+        manager.close()
+        store.close()
+
+
+def test_load_task_workflow_and_dispatch_recover_site_for_legacy_general_task(tmp_path, monkeypatch):
+    _configure_web_paths(tmp_path, monkeypatch)
+    store = web_app.LocalStore()
+    manager = web_app.TaskManager(store)
+    monkeypatch.setattr(manager, "_dispatch_once", lambda: None)
+    try:
+        account_172 = store.add_account("172", "cn")
+        account_akai = store.add_account("akai", "ai")
+        store.save_keys(
+            [
+                {**_saved_key(), "id": "key_cn", "name": "cn-rh", "site": "cn", "account_id": account_172["id"]},
+                {**_saved_key(), "id": "key_ai", "name": "ai-rh", "site": "ai", "account_id": account_akai["id"]},
+            ]
+        )
+        wf_id, _, _ = store.save_workflow(
+            "akai_video_api.json",
+            json.dumps({"1": {"class_type": "SaveImage", "inputs": {}}}),
+            account_id=account_akai["id"],
+            remote_workflow_id="2125908760790368258",
+            register=True,
+        )
+        store.set_current_account(web_app.GENERAL_ACCOUNT_ID)
+        task = manager.submit_task(
+            wf_id,
+            {},
+            {},
+            None,
+            str(tmp_path / "outputs"),
+            remote_workflow_id="2125908760790368258",
+            execution_target="runninghub",
+        )
+        # Simulate a legacy task row created before the guard, with account_id="__general__".
+        store.update_task(task["id"], account_id=web_app.GENERAL_ACCOUNT_ID)
+        legacy_task = store.task(task["id"])
+        assert [item["name"] for item in manager._keys_for_task(legacy_task, store.keys())] == ["ai-rh"]
+
+        replay = store.load_task_workflow(task["id"])
+        assert replay["workflow_account_id"] == account_akai["id"]
+        assert replay["workflow_site"] == "ai"
+    finally:
+        manager.close()
+        store.close()
+
+
+def test_workflow_not_exists_error_includes_workflow_id_and_site(tmp_path, monkeypatch):
+    _configure_web_paths(tmp_path, monkeypatch)
+    store = web_app.LocalStore()
+    manager = web_app.TaskManager(store)
+    monkeypatch.setattr(manager, "_dispatch_once", lambda: None)
+    monkeypatch.setattr(web_app, "_apply_file_args", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        web_app,
+        "_submit",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RhCliError(
+                "SUBMIT_FAILED",
+                "任务提交失败：workflow not exists",
+                detail={"code": 380, "msg": "workflow not exists", "errorMessages": None, "data": None},
+            )
+        ),
+    )
+    try:
+        account_172 = store.add_account("172", "cn")
+        store.save_keys(
+            [
+                {**_saved_key(), "id": "key_cn", "name": "cn-rh", "site": "cn", "account_id": account_172["id"]},
+            ]
+        )
+        wf_id, _, _ = store.save_workflow(
+            "cn_api.json",
+            json.dumps({"1": {"class_type": "SaveImage", "inputs": {}}}),
+            account_id=account_172["id"],
+            remote_workflow_id="2125908760790368258",
+            register=True,
+        )
+        task = manager.submit_task(
+            wf_id,
+            {},
+            {},
+            "key_cn",
+            str(tmp_path / "outputs"),
+            remote_workflow_id="2125908760790368258",
+            execution_target="runninghub",
+        )
+        key_record = store.get_key("key_cn")
+        manager._run_task(task["id"], key_record, threading.Event(), recovery=False, automatic_dispatch=False)
+        failed = store.task(task["id"])
+        assert failed["status"] == "failed"
+        assert "2125908760790368258" in failed["error"]
+        assert "cn-rh" in failed["error"]
+        assert "cn 站" in failed["error"]
+    finally:
+        manager.close()
+        store.close()
