@@ -12,6 +12,7 @@ from rh_cli.errors import RhCliError
 from rh_cli.http import get_site_config, RhHttpClient
 from rh_cli.output import RunResult, resolve_output_path
 from rh_cli.poll import poll_task
+from rh_cli.workflow.client import _extract_task_cost
 
 from .payload import ModelRunInput, build_payload
 
@@ -27,11 +28,9 @@ def _extract_task_id(response: dict[str, Any]) -> str | None:
     return str(task_id) if task_id else None
 
 
-def _extract_usage(final: dict[str, Any]) -> tuple[str | None, Any | None]:
-    usage = final.get("usage") or {}
-    cost = usage.get("consumeMoney") or usage.get("thirdPartyConsumeMoney")
-    duration = usage.get("taskCostTime")
-    return (str(cost) if cost is not None else None, duration)
+def _extract_usage(final: dict[str, Any]) -> tuple[str | None, str | None, Any | None]:
+    cost_type, cost, duration = _extract_task_cost([final])
+    return (cost_type, cost, duration)
 
 
 def execute_model(
@@ -78,7 +77,7 @@ def execute_model(
         if not results:
             raise RhCliError("TASK_FAILED", "任务完成但没有返回结果。", detail=final)
 
-        cost, duration = _extract_usage(final)
+        cost_type, cost, duration = _extract_usage(final)
         files: list[str] = []
         texts: list[str] = []
         file_index = 0
@@ -105,4 +104,4 @@ def execute_model(
 
     if not files and not texts:
         raise RhCliError("TASK_FAILED", "结果中没有可下载文件或文本。", detail=results)
-    return RunResult(files=files, texts=texts, cost=cost, duration=duration, task_id=task_id)
+    return RunResult(files=files, texts=texts, cost=cost, cost_type=cost_type, duration=duration, task_id=task_id)

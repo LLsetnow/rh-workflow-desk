@@ -62,6 +62,44 @@ def test_extract_task_cost_allows_zero_and_omits_missing_values():
     assert _extract_task_cost([{"consumeCoins": "", "consumeMoney": None}]) == (None, None, None)
 
 
+def test_extract_task_cost_reads_charged_point_from_outputs_and_usage():
+    assert _extract_task_cost([
+        {
+            "fileUrl": "https://example.com/a.mp4",
+            "fileType": "mp4",
+            "taskCostTime": "225",
+            "thirdPartyConsumeMoney": None,
+            "consumeMoney": None,
+            "consumeCoins": None,
+            "settleMode": "POINT",
+            "chargedPoint": "38.25",
+        }
+    ]) == ("points", "38.25", "225")
+
+    assert _extract_task_cost([
+        {
+            "usage": {
+                "consumeMoney": None,
+                "consumeCoins": None,
+                "taskCostTime": "12",
+                "settleMode": "POINT",
+                "chargedPoint": "1.28",
+            }
+        }
+    ]) == ("points", "1.28", "12")
+
+
+def test_extract_task_cost_prefers_nonzero_charge_and_scans_later_outputs():
+    assert _extract_task_cost([
+        {"chargedPoint": "0", "consumeMoney": "0.055", "taskCostTime": "224"}
+    ]) == ("money", "0.055", "224")
+
+    assert _extract_task_cost([
+        {"fileUrl": "https://example.com/a.png"},
+        {"chargedPoint": "12.5", "settleMode": "POINT", "taskCostTime": "42"},
+    ]) == ("points", "12.5", "42")
+
+
 def test_poll_retries_transient_network_error(monkeypatch):
     """一次瞬时网络错误后应继续轮询，最终拿到结果，而不是直接崩溃。"""
     monkeypatch.setattr(wf_client.time, "sleep", lambda *_: None)

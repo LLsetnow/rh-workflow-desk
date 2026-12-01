@@ -4995,3 +4995,95 @@ def test_workflow_not_exists_error_includes_workflow_id_and_site(tmp_path, monke
     finally:
         manager.close()
         store.close()
+
+
+def test_task_cost_extracts_charged_point_and_exposes_points_across_views(tmp_path, monkeypatch):
+    _configure_web_paths(tmp_path, monkeypatch)
+    outputs_payload = [
+        {
+            "fileUrl": "https://example.com/result.mp4",
+            "fileType": "mp4",
+            "taskCostTime": "225",
+            "nodeId": "180",
+            "thirdPartyConsumeMoney": None,
+            "consumeMoney": None,
+            "consumeCoins": None,
+            "settleMode": "POINT",
+            "chargedPoint": "38.25",
+        }
+    ]
+    assert web_app.TaskManager._task_cost(outputs_payload) == ("points", "38.25", "225")
+
+    store = web_app.LocalStore()
+    manager = web_app.TaskManager(store)
+    monkeypatch.setattr(manager, "_dispatch_once", lambda: None)
+    try:
+        account_akai = store.add_account("akai", "ai")
+        store.save_keys(
+            [
+                {
+                    **_saved_key(),
+                    "id": "key_ai",
+                    "name": "ai-rh",
+                    "site": "ai",
+                    "account_id": account_akai["id"],
+                    "points": "1095.88",
+                    "coins": "0",
+                    "balance": "0.4550",
+                    "balance_checked_at": web_app.now_ms(),
+                }
+            ]
+        )
+        wf_id, _, _ = store.save_workflow(
+            "point_test_api.json",
+            json.dumps({"1": {"class_type": "SaveImage", "inputs": {}}}),
+            account_id=account_akai["id"],
+            remote_workflow_id="2125908760790368258",
+            register=True,
+        )
+        output_dir = tmp_path / "outputs"
+        task = manager.submit_task(
+            wf_id,
+            {},
+            {},
+            "key_ai",
+            str(output_dir),
+            remote_workflow_id="2125908760790368258",
+            execution_target="runninghub",
+        )
+        artifact = Path(task["output_dir"]) / "output_1.png"
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_bytes(b"png-bytes")
+        cost_type, cost, duration = manager._task_cost(outputs_payload)
+        store.update_task(
+            task["id"],
+            status="completed",
+            progress="已完成 · 保存 1 个产物",
+            completed_at=web_app.now_ms(),
+            outputs_json=json.dumps(
+                [{"kind": "file", "path": str(artifact), "name": "output_1.png", "file_type": "png", "mime": "image/png", "node_id": "180"}],
+                ensure_ascii=False,
+            ),
+            cost_type=cost_type,
+            cost=cost,
+            duration=str(duration),
+        )
+
+        public_task = next(item for item in manager.public_tasks() if item["id"] == task["id"])
+        assert public_task["cost_type"] == "points"
+        assert public_task["cost"] == "38.25"
+
+        outputs_view = web_app.public_outputs(store, manager)
+        output_item = next(item for item in outputs_view["outputs"] if item["task_id"] == task["id"])
+        assert output_item["cost_type"] == "points"
+        assert output_item["cost"] == "38.25"
+
+        dashboard = web_app.public_dashboard(store, manager, days=30)
+        assert dashboard["summary"]["points_spent"] == "38.25"
+        assert dashboard["balances"]["points"] == "1095.88"
+        recent_item = next(item for item in dashboard["recent"] if item["task_id"] == task["id"])
+        assert recent_item["cost_type"] == "points"
+        assert recent_item["cost"] == "38.25"
+    finally:
+        manager.close()
+        store.close()

@@ -29,6 +29,7 @@ from rh_cli.http import (
 from rh_cli.workflow.client import (
     _apply_file_args,
     _apply_overrides,
+    _extract_task_cost,
     _normalise_output_ext,
     _output_file_url,
     _output_text,
@@ -7689,24 +7690,7 @@ class TaskManager:
 
     @staticmethod
     def _task_cost(outputs: list[dict[str, Any]]) -> tuple[str | None, str | None, Any]:
-        if not outputs:
-            return None, None, None
-        first = outputs[0] if isinstance(outputs[0], dict) else {}
-        usage = first.get("usage") if isinstance(first.get("usage"), dict) else {}
-        duration = first.get("taskCostTime")
-        if duration is None:
-            duration = usage.get("taskCostTime")
-        for field, cost_type in (
-            ("consumePoint", "points"),
-            ("consumePoints", "points"),
-            ("consumeCoins", "coins"),
-            ("consumeMoney", "money"),
-        ):
-            for source in (usage, first):
-                value = source.get(field)
-                if value is not None and str(value).strip():
-                    return cost_type, str(value), duration
-        return None, None, duration
+        return _extract_task_cost(outputs)
 
 
 def public_state(

@@ -9,6 +9,7 @@ from rh_cli.errors import RhCliError
 from rh_cli.http import API_HOST, RhHttpClient
 from rh_cli.output import RunResult, resolve_output_path
 from rh_cli.poll import poll_task
+from rh_cli.workflow.client import _extract_task_cost
 
 from .nodes import apply_modifications, parse_webapp_id
 
@@ -107,9 +108,7 @@ def run_app(
         if not results:
             raise RhCliError("TASK_FAILED", "任务完成但没有返回结果。", detail=final)
 
-        usage = final.get("usage") or {}
-        cost = usage.get("consumeMoney") or usage.get("thirdPartyConsumeMoney")
-        duration = usage.get("taskCostTime")
+        cost_type, cost, duration = _extract_task_cost([final])
 
         files: list[str] = []
         texts: list[str] = []
@@ -139,6 +138,7 @@ def run_app(
         files=files,
         texts=texts,
         cost=str(cost) if cost is not None else None,
+        cost_type=cost_type,
         duration=duration,
         task_id=str(task_id),
     )

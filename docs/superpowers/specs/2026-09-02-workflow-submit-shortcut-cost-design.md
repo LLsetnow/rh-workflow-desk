@@ -36,9 +36,9 @@
 
 任务完成时，后端从 RunningHub 返回值保存 `cost_type` 和 `cost`。前端按类型显示：
 
-- `consumePoint` / `consumePoints` 保存为 `cost_type === "points"`，显示 `消耗 {cost} 积分`
+- `chargedPoint` / `chargedPoints` / `consumePoint` / `consumePoints` 保存为 `cost_type === "points"`，显示 `消耗 {cost} 积分`
 - `consumeCoins` 保存为 `cost_type === "coins"`，继续显示 `消耗 {cost} RH 币`，不重写历史任务
-- `consumeMoney` 保存为 `cost_type === "money"`，按任务凭据站点显示人民币或美元金额
+- `consumeMoney` / `thirdPartyConsumeMoney` 保存为 `cost_type === "money"`，按任务凭据站点显示人民币或美元金额
 - 任务尚未完成或没有费用字段：显示“费用待返回”或保持空白，不猜测金额
 
 任务队列卡片在任务底部显示费用标签；任务详情弹窗的元信息区域显示同样的费用信息。旧任务没有费用字段时兼容展示，不修改数据库历史数据。
@@ -79,7 +79,7 @@
 Ctrl + Enter / 点击加入任务队列
   -> submitTask()
   -> 现有本地任务创建与远程执行
-  -> outputs 返回 consumePoint(s) / consumeCoins / consumeMoney
+  -> outputs 返回 chargedPoint(s) / consumePoint(s) / consumeCoins / consumeMoney
   -> 后端按原始计费类型保存 cost_type + cost
   -> /api/state 返回任务费用
   -> 队列卡片和详情弹窗格式化展示

@@ -415,25 +415,92 @@ def _poll_outputs(
     raise RhCliError("TASK_TIMEOUT", f"任务超过 {max_seconds}s 仍未完成，taskId={task_id}（可稍后手动查询）。")
 
 
-def _extract_task_cost(outputs: list[dict[str, Any]]) -> tuple[str | None, str | None, str | None]:
-    """从首个工作流输出中提取积分、历史 RH 币或金额消耗。"""
+_COST_FIELD_PRIORITY: tuple[tuple[str, str], ...] = (
+    ("chargedPoint", "points"),
+    ("chargedPoints", "points"),
+    ("consumePoint", "points"),
+    ("consumePoints", "points"),
+    ("consumeCoins", "coins"),
+    ("consumeMoney", "money"),
+    ("thirdPartyConsumeMoney", "money"),
+)
+
+
+def _cost_field_order(settle_mode: str) -> tuple[tuple[str, str], ...]:
+    mode = settle_mode.strip().upper()
+    if mode in {"POINT", "POINTS"}:
+        return _COST_FIELD_PRIORITY
+    if mode in {"COIN", "COINS"}:
+        return (
+            ("consumeCoins", "coins"),
+            ("chargedPoint", "points"),
+            ("chargedPoints", "points"),
+            ("consumePoint", "points"),
+            ("consumePoints", "points"),
+            ("consumeMoney", "money"),
+            ("thirdPartyConsumeMoney", "money"),
+        )
+    if mode in {"MONEY", "BALANCE", "CASH"}:
+        return (
+            ("consumeMoney", "money"),
+            ("thirdPartyConsumeMoney", "money"),
+            ("chargedPoint", "points"),
+            ("chargedPoints", "points"),
+            ("consumePoint", "points"),
+            ("consumePoints", "points"),
+            ("consumeCoins", "coins"),
+        )
+    return _COST_FIELD_PRIORITY
+
+
+def _is_zero_cost(value: str) -> bool:
+    try:
+        return float(value) == 0.0
+    except ValueError:
+        return False
+
+
+def _extract_task_cost(outputs: list[dict[str, Any]]) -> tuple[str | None, str | None, Any]:
+    """从工作流输出或 usage 对象中提取积分、历史 RH 币或金额消耗。"""
     if not outputs:
         return (None, None, None)
-    first = outputs[0] if isinstance(outputs[0], dict) else {}
-    usage = first.get("usage") if isinstance(first.get("usage"), dict) else {}
-    duration = first.get("taskCostTime")
-    if duration is None:
-        duration = usage.get("taskCostTime")
-    for field, cost_type in (
-        ("consumePoint", "points"),
-        ("consumePoints", "points"),
-        ("consumeCoins", "coins"),
-        ("consumeMoney", "money"),
-    ):
-        for source in (usage, first):
+    sources: list[dict[str, Any]] = []
+    for item in outputs:
+        if not isinstance(item, dict):
+            continue
+        usage = item.get("usage")
+        if isinstance(usage, dict):
+            sources.append(usage)
+        sources.append(item)
+    if not sources:
+        return (None, None, None)
+
+    duration: Any = None
+    settle_mode = ""
+    for source in sources:
+        if duration is None and source.get("taskCostTime") is not None:
+            duration = source.get("taskCostTime")
+        if not settle_mode:
+            raw_mode = source.get("settleMode")
+            if raw_mode is not None and str(raw_mode).strip():
+                settle_mode = str(raw_mode).strip()
+
+    field_order = _cost_field_order(settle_mode)
+    zero_fallback: tuple[str, str] | None = None
+    for field, cost_type in field_order:
+        for source in sources:
             value = source.get(field)
-            if value is not None and str(value).strip():
-                return (cost_type, str(value), duration)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if not text:
+                continue
+            if not _is_zero_cost(text):
+                return (cost_type, text, duration)
+            if zero_fallback is None:
+                zero_fallback = (cost_type, text)
+    if zero_fallback is not None:
+        return (zero_fallback[0], zero_fallback[1], duration)
     return (None, None, duration)
 
 

@@ -35,3 +35,8 @@ test("dashboard summaries expose RMB conversion details", () => {
     { site: "cn", symbol: "¥", value: "1.25" },
   ]), "真实价格：$0.12 → ¥0.806694；¥1.25 → ¥1.25");
 });
+
+test("point charges do not apply legacy RH coin RMB conversion", () => {
+  assert.equal(pricing.cnyValue({ cost_type: "points", cost: "38.25" }), null);
+  assert.equal(pricing.tooltip({ cost_type: "points", cost: "38.25" }), "");
+});
