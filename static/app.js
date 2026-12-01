@@ -9,7 +9,7 @@
   var submitTaskName = "";
   var submitExecutionTarget = "";
   var submitExecutionTargetExplicit = false;
-  var appState = { workflowId: "", remoteWorkflowId: "", workflow: null, workflowName: "", workflowSourceDir: "", workflowAccountId: "", workflowInputConfig: null, analysis: null, workflowDirty: false, bypassedNodes: {}, keys: [], accounts: [], currentAccountId: "", tasks: [], taskPage: 1, settings: null, loading: false, activeFileInputId: "", configEditor: null, mediaInputBusy: false };
+  var appState = { workflowId: "", remoteWorkflowId: "", workflow: null, workflowName: "", workflowSourceDir: "", workflowAccountId: "", workflowInputConfig: null, analysis: null, workflowDirty: false, bypassedNodes: {}, keys: [], accounts: [], currentAccountId: "", tasks: [], taskPage: 1, settings: null, loading: false, activeFileInputId: "", configEditor: null, mediaInputBusy: false, expandedNodeId: "" };
   var previewUrls = {};
   var previewFiles = {};
   var draggedPreviewInputId = "";
@@ -450,6 +450,7 @@
   }
 
   function scheduleDraftSave() {
+    syncNodeCardStatuses();
     window.clearTimeout(draftSaveTimer);
     draftSaveTimer = window.setTimeout(saveDraftNow, 180);
   }
@@ -474,47 +475,286 @@
     return appState.workflowAccountId || appState.currentAccountId || "";
   }
 
+  var VIRTUAL_MANAGED_FIELDS = {
+    resolutionselector: { aspect_ratio: true, megapixels: true, multiple: true },
+    randomnoise: { noise_seed: true, seed: true, mode: true }
+  };
+
+  function nodeDisplayTitle(nodeId, node) {
+    return String((node && node._meta && node._meta.title) || (node && node.class_type) || nodeId || "");
+  }
+
+  function cleanLegacyNodeLabel(rawLabel, nodeTitle, field) {
+    var label = String(rawLabel || "").trim();
+    if (!label) return nodeTitle;
+    if (field && label === nodeTitle + " · " + field) return nodeTitle;
+    return label;
+  }
+
+  function workflowNodeScalarEntries(nodeId, node, automaticById) {
+    if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") return [];
+    var strNodeId = String(nodeId);
+    var title = nodeDisplayTitle(strNodeId, node);
+    var classType = String(node.class_type || "");
+    var lowerClass = classType.toLowerCase();
+    var managed = VIRTUAL_MANAGED_FIELDS[lowerClass] || {};
+    var entries = [];
+    if (lowerClass === "resolutionselector") {
+      var resId = strNodeId + ":__resolution__";
+      entries.push({
+        id: resId, node_id: strNodeId, field: "", field_key: "__resolution__",
+        title: title, class_type: classType, label: title, kind: "resolution",
+        required: Boolean(automaticById[resId] && automaticById[resId].required),
+        virtual: true, default: "", default_value: ""
+      });
+    }
+    if (lowerClass === "randomnoise") {
+      var noiseId = strNodeId + ":__random_noise__";
+      entries.push({
+        id: noiseId, node_id: strNodeId, field: "", field_key: "__random_noise__",
+        title: title, class_type: classType, label: title, kind: "random_noise",
+        required: Boolean(automaticById[noiseId] && automaticById[noiseId].required),
+        virtual: true, default: "", default_value: ""
+      });
+    }
+    Object.keys(node.inputs).forEach(function (field) {
+      var value = node.inputs[field];
+      if (value !== null && typeof value === "object") return;
+      if (managed[field]) return;
+      var id = strNodeId + ":" + field;
+      var autoItem = automaticById[id] || {};
+      var isModel = ["lora_name", "unet_name"].indexOf(field) !== -1;
+      var kind = isModel ? "text" : (autoItem.kind || (typeof value === "boolean" ? "boolean" : (typeof value === "number" ? "number" : "text")));
+      entries.push({
+        id: id, node_id: strNodeId, field: field, field_key: field,
+        title: title, class_type: classType, label: title + " · " + field,
+        kind: kind, required: Boolean(autoItem.required),
+        virtual: false, default: value == null ? "" : String(value), default_value: value
+      });
+    });
+    return entries;
+  }
+
+  function primaryNodeEntry(entries) {
+    var priorities = ["file", "prompt", "resolution", "random_noise"];
+    for (var i = 0; i < priorities.length; i += 1) {
+      var found = (entries || []).find(function (entry) { return entry.kind === priorities[i]; });
+      if (found) return found;
+    }
+    var modelEntry = (entries || []).find(function (entry) { return ["lora_name", "unet_name"].indexOf(entry.field) !== -1; });
+    return modelEntry || (entries && entries[0]) || null;
+  }
+
   function effectiveWorkflowAnalysis(baseAnalysis, config, workflow) {
     var base = baseAnalysis && typeof baseAnalysis === "object" ? baseAnalysis : {};
     var models = workflowModelInputs(workflow);
-    var result = Object.assign({}, base, { input_mode: "auto", custom_inputs: models, custom_input_count: models.length });
-    if (!config || config.mode !== "manual" || !Array.isArray(config.items) || !workflow || typeof workflow !== "object") return result;
-    var nodes = workflow;
-    var files = [], prompts = [], resolutions = [], randomNoise = [], custom = [];
-    (config.items || []).forEach(function (raw) {
-      if (!raw || typeof raw !== "object") return;
-      var nodeId = String(raw.node_id || "");
-      var field = String(raw.field || "");
-      var node = nodes[nodeId];
-      if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") return;
-      var kind = String(raw.kind || "text").toLowerCase();
-      var item = Object.assign({}, raw, {
-        id: String(raw.id || (nodeId + ":" + field)),
-        node_id: nodeId,
-        field: field,
-        title: String(raw.label || raw.title || (node._meta && node._meta.title) || node.class_type || nodeId),
-        class_type: String(raw.class_type || node.class_type || "")
-      });
-      if (["lora_name", "unet_name"].indexOf(field) !== -1) { kind = item.kind = "text"; item.options = []; }
-      if (kind === "resolution") {
-        var resolution = (base.resolution_inputs || []).find(function (entry) { return String(entry.node_id || entry.id) === nodeId; });
-        item = Object.assign({}, resolution || {}, item, { id: item.id, node_id: nodeId, title: item.title, config_id: item.id });
-        resolutions.push(item);
-      } else if (kind === "random_noise") {
-        var noise = (base.random_noise_inputs || []).find(function (entry) { return String(entry.node_id || entry.id) === nodeId; });
-        item = Object.assign({}, noise || {}, item, { id: item.id, node_id: nodeId, title: item.title, config_id: item.id });
-        randomNoise.push(item);
-      } else if (kind === "file") {
-        item.default = node.inputs[field] == null ? "" : String(node.inputs[field]);
-        files.push(item);
-      } else if (kind === "prompt") {
-        item.default = node.inputs[field] == null ? "" : String(node.inputs[field]);
-        prompts.push(item);
-      } else {
-        item.default = node.inputs[field] == null ? "" : String(node.inputs[field]);
-        custom.push(item);
-      }
+    var automaticById = {};
+    (base.file_inputs || []).forEach(function (item) { automaticById[String(item.id || "")] = { kind: "file", required: Boolean(item.required !== false) }; });
+    (base.prompt_inputs || []).forEach(function (item) { automaticById[String(item.id || "")] = { kind: "prompt", required: Boolean(item.required) }; });
+    (base.resolution_inputs || []).forEach(function (item) {
+      var nid = String(item.node_id || item.id || "");
+      if (nid) automaticById[nid + ":__resolution__"] = { kind: "resolution", required: Boolean(item.required) };
     });
+    (base.random_noise_inputs || []).forEach(function (item) {
+      var nid = String(item.node_id || item.id || "");
+      if (nid) automaticById[nid + ":__random_noise__"] = { kind: "random_noise", required: Boolean(item.required) };
+    });
+
+    if (!config || config.mode !== "manual" || !workflow || typeof workflow !== "object") {
+      var autoResult = Object.assign({}, base, { input_mode: "auto" });
+      var detectedOrder = [];
+      var seenDetected = {};
+      ["file_inputs", "prompt_inputs", "resolution_inputs", "random_noise_inputs"].forEach(function (key) {
+        (base[key] || []).forEach(function (item) {
+          var nid = String(item.node_id || item.id || "");
+          if (nid && !seenDetected[nid]) {
+            seenDetected[nid] = true;
+            detectedOrder.push(nid);
+          }
+        });
+      });
+      models.forEach(function (item) {
+        var nid = String(item.node_id || "");
+        if (nid && !seenDetected[nid]) {
+          seenDetected[nid] = true;
+          detectedOrder.push(nid);
+        }
+      });
+      var covered = {};
+      (base.file_inputs || []).forEach(function (item) { covered[String(item.id || "")] = true; });
+      (base.prompt_inputs || []).forEach(function (item) { covered[String(item.id || "")] = true; });
+      var autoCustom = models.slice();
+      autoCustom.forEach(function (item) { covered[String(item.id || "")] = true; });
+      var autoInputNodes = [];
+      detectedOrder.forEach(function (nid) {
+        var node = workflow && workflow[nid];
+        var title = nodeDisplayTitle(nid, node);
+        var classType = String(node && node.class_type || "");
+        var entries = workflow ? workflowNodeScalarEntries(nid, node, automaticById) : [];
+        entries.forEach(function (entry) {
+          if (entry.virtual || covered[entry.id]) return;
+          covered[entry.id] = true;
+          autoCustom.push({
+            id: entry.id, node_id: nid, field: entry.field, title: title,
+            node_label: title, label: entry.field, class_type: classType,
+            kind: entry.kind, default: entry.default, required: false
+          });
+        });
+        autoInputNodes.push({
+          node_id: nid, title: title, label: title, class_type: classType,
+          required: entries.some(function (entry) { return entry.required; }),
+          param_count: entries.length || 1
+        });
+      });
+      autoResult.custom_inputs = autoCustom;
+      autoResult.custom_input_count = autoCustom.length;
+      autoResult.input_nodes = autoInputNodes;
+      return autoResult;
+    }
+
+    var nodeSpecs = [];
+    if (Array.isArray(config.nodes)) {
+      var seenNodes = {};
+      config.nodes.forEach(function (rawNode) {
+        if (!rawNode || typeof rawNode !== "object") return;
+        var nid = String(rawNode.node_id || rawNode.id || "").split(":", 1)[0].trim();
+        if (!nid || !workflow[nid] || seenNodes[nid]) return;
+        seenNodes[nid] = true;
+        var overrides = {};
+        var overrideOrder = [];
+        if (rawNode.fields && typeof rawNode.fields === "object") {
+          Object.keys(rawNode.fields).forEach(function (key) {
+            if (rawNode.fields[key] && typeof rawNode.fields[key] === "object") {
+              overrides[key] = rawNode.fields[key];
+              overrideOrder.push(key);
+            }
+          });
+        }
+        nodeSpecs.push({
+          node_id: nid,
+          label: String(rawNode.label || nodeDisplayTitle(nid, workflow[nid]) || nid).trim(),
+          overrides: overrides,
+          overrideOrder: overrideOrder,
+          explicitRequired: typeof rawNode.required === "boolean" ? rawNode.required : null
+        });
+      });
+    } else if (Array.isArray(config.items)) {
+      var mergedByNode = {};
+      var mergedOrder = [];
+      config.items.forEach(function (raw) {
+        if (!raw || typeof raw !== "object") return;
+        var nid = String(raw.node_id || (raw.id ? String(raw.id).split(":", 1)[0] : "")).trim();
+        if (!nid || !workflow[nid]) return;
+        var field = String(raw.field || "").trim();
+        var kind = String(raw.kind || "text").toLowerCase();
+        var key = kind === "resolution" ? "__resolution__" : (kind === "random_noise" ? "__random_noise__" : field);
+        if (!key) return;
+        if (!mergedByNode[nid]) {
+          mergedByNode[nid] = { node_id: nid, rawLabels: [], overrides: {}, overrideOrder: [] };
+          mergedOrder.push(nid);
+        }
+        mergedByNode[nid].overrides[key] = raw;
+        if (mergedByNode[nid].overrideOrder.indexOf(key) === -1) mergedByNode[nid].overrideOrder.push(key);
+        mergedByNode[nid].rawLabels.push({ label: String(raw.label || "").trim(), field: field });
+      });
+      mergedOrder.forEach(function (nid) {
+        var bucket = mergedByNode[nid];
+        var title = nodeDisplayTitle(nid, workflow[nid]);
+        var nodeLabel = bucket.rawLabels.length === 1
+          ? cleanLegacyNodeLabel(bucket.rawLabels[0].label, title, bucket.rawLabels[0].field)
+          : title;
+        nodeSpecs.push({
+          node_id: nid, label: nodeLabel, overrides: bucket.overrides,
+          overrideOrder: bucket.overrideOrder, explicitRequired: null
+        });
+      });
+    } else {
+      return Object.assign({}, base, { input_mode: "auto", custom_inputs: models, custom_input_count: models.length });
+    }
+
+    var files = [], prompts = [], resolutions = [], randomNoise = [], custom = [], inputNodes = [];
+    nodeSpecs.forEach(function (spec) {
+      var nid = spec.node_id;
+      var node = workflow[nid];
+      if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") return;
+      var title = nodeDisplayTitle(nid, node);
+      var classType = String(node.class_type || "");
+      var entries = workflowNodeScalarEntries(nid, node, automaticById);
+      var entryByKey = {};
+      entries.forEach(function (entry) { entryByKey[entry.field_key] = entry; });
+      var primary = primaryNodeEntry(entries);
+      var orderedKeys = [];
+      if (primary && ["file", "prompt", "resolution", "random_noise"].indexOf(primary.kind) !== -1) {
+        orderedKeys.push(primary.field_key);
+      }
+      spec.overrideOrder.forEach(function (key) {
+        if (orderedKeys.indexOf(key) === -1 && (entryByKey[key] || Object.prototype.hasOwnProperty.call(node.inputs, key))) {
+          orderedKeys.push(key);
+        }
+      });
+      entries.forEach(function (entry) {
+        if (orderedKeys.indexOf(entry.field_key) === -1) orderedKeys.push(entry.field_key);
+      });
+      var hasExplicitOverrides = spec.overrideOrder.length > 0;
+      var nodeRequired = false;
+      orderedKeys.forEach(function (key) {
+        var entry = entryByKey[key];
+        var ov = spec.overrides[key];
+        var isVirtual = entry ? Boolean(entry.virtual) : (key === "__resolution__" || key === "__random_noise__");
+        var field = isVirtual ? "" : (entry ? entry.field : key);
+        var isModel = ["lora_name", "unet_name"].indexOf(field) !== -1;
+        var kind = isModel ? "text" : String((ov && ov.kind) || (entry && entry.kind) || "text").toLowerCase();
+        var required = ov
+          ? Boolean(ov.required)
+          : (hasExplicitOverrides
+            ? false
+            : (spec.explicitRequired !== null
+              ? Boolean(spec.explicitRequired && primary && primary.field_key === key)
+              : Boolean(entry && entry.required)));
+        if (required) nodeRequired = true;
+        var customLabel = ov && String(ov.label || "").trim() ? String(ov.label).trim() : "";
+        var itemLabel = customLabel || (isVirtual || orderedKeys.length === 1 || (primary && primary.field_key === key && (kind === "file" || kind === "prompt")) ? spec.label : (field || spec.label));
+        var itemId = nid + ":" + key;
+        var item = {
+          id: itemId, node_id: nid, field: field, title: itemLabel,
+          node_label: spec.label, label: itemLabel, class_type: classType,
+          kind: kind, required: required,
+          options: isModel ? [] : (ov && Array.isArray(ov.options) ? ov.options.slice() : []),
+          virtual: isVirtual
+        };
+        if (kind === "resolution") {
+          var resolution = (base.resolution_inputs || []).find(function (r) { return String(r.node_id || r.id) === nid; });
+          resolutions.push(Object.assign({}, resolution || {
+            aspect_ratio: String(node.inputs.aspect_ratio || resolutionAspectRatios[0]),
+            megapixels: node.inputs.megapixels == null ? 0.4 : node.inputs.megapixels,
+            aspect_ratio_options: resolutionAspectRatios
+          }, item, { id: itemId, node_id: nid, title: itemLabel, node_label: spec.label, config_id: itemId }));
+        } else if (kind === "random_noise") {
+          var noise = (base.random_noise_inputs || []).find(function (r) { return String(r.node_id || r.id) === nid; });
+          var seedField = Object.prototype.hasOwnProperty.call(node.inputs, "noise_seed") || !Object.prototype.hasOwnProperty.call(node.inputs, "seed") ? "noise_seed" : "seed";
+          randomNoise.push(Object.assign({}, noise || {
+            seed_field: seedField, mode_field: "mode",
+            seed: node.inputs[seedField] == null ? 0 : node.inputs[seedField],
+            mode: String(node.inputs.mode || "randomize")
+          }, item, { id: itemId, node_id: nid, title: itemLabel, node_label: spec.label, config_id: itemId }));
+        } else if (kind === "file") {
+          item.default = node.inputs[field] == null ? "" : String(node.inputs[field]);
+          files.push(item);
+        } else if (kind === "prompt") {
+          item.default = node.inputs[field] == null ? "" : String(node.inputs[field]);
+          prompts.push(item);
+        } else {
+          item.default = node.inputs[field] == null ? "" : String(node.inputs[field]);
+          custom.push(item);
+        }
+      });
+      inputNodes.push({
+        node_id: nid, title: title, label: spec.label, class_type: classType,
+        required: nodeRequired, param_count: orderedKeys.length
+      });
+    });
+
+    var result = Object.assign({}, base);
     result.file_inputs = files;
     result.prompt_inputs = prompts;
     result.resolution_inputs = resolutions;
@@ -525,6 +765,7 @@
     result.resolution_count = resolutions.length;
     result.random_noise_count = randomNoise.length;
     result.custom_input_count = custom.length;
+    result.input_nodes = inputNodes;
     result.input_mode = "manual";
     return result;
   }
@@ -1160,13 +1401,113 @@
     button.title = isLight ? "切换到夜间模式" : "切换到日间模式";
   }
 
+  function toggleNodeAccordion(nodeId, forceExpand) {
+    nodeId = String(nodeId || "").trim();
+    if (!nodeId) return;
+    var grid = document.querySelector(".workflow-node-grid");
+    if (!grid) return;
+    var cards = Array.prototype.slice.call(grid.querySelectorAll(".node-accordion-card"));
+    var targetCard = cards.find(function (card) { return String(card.dataset.nodeId || "") === nodeId; });
+    if (!targetCard) return;
+    var currentlyExpanded = targetCard.classList.contains("is-expanded");
+    var shouldExpand = typeof forceExpand === "boolean" ? forceExpand : !currentlyExpanded;
+    var nextExpandedId = shouldExpand ? nodeId : "";
+    if (appState.expandedNodeId === nextExpandedId && currentlyExpanded === shouldExpand) return;
+
+    var reducedMotion = Boolean(
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+    var firstRects = typeof Map === "function" ? new Map() : null;
+    if (!reducedMotion && firstRects && typeof targetCard.animate === "function") {
+      cards.forEach(function (card) {
+        if (card._rhFlipAnim) {
+          try { card._rhFlipAnim.cancel(); } catch (error) {}
+          card._rhFlipAnim = null;
+        }
+        firstRects.set(card, card.getBoundingClientRect());
+      });
+    }
+
+    appState.expandedNodeId = nextExpandedId;
+    cards.forEach(function (card) {
+      var isNowExpanded = String(card.dataset.nodeId || "") === nextExpandedId;
+      var wasExpanded = card.classList.contains("is-expanded");
+      card.classList.toggle("is-expanded", isNowExpanded);
+      if (!reducedMotion && wasExpanded !== isNowExpanded) {
+        card.classList.add("is-animating");
+        if (card._rhAnimTimer) window.clearTimeout(card._rhAnimTimer);
+        card._rhAnimTimer = window.setTimeout(function () {
+          card.classList.remove("is-animating");
+          card._rhAnimTimer = 0;
+        }, 260);
+      }
+      var trigger = card.querySelector(".node-tile-trigger");
+      if (trigger) trigger.setAttribute("aria-expanded", isNowExpanded ? "true" : "false");
+    });
+
+    if (!reducedMotion && firstRects && firstRects.size) {
+      cards.forEach(function (card) {
+        var first = firstRects.get(card);
+        var last = card.getBoundingClientRect();
+        if (!first || !last) return;
+        var dx = first.left - last.left;
+        var dy = first.top - last.top;
+        if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+        var anim = card.animate(
+          [
+            { transform: "translate(" + dx + "px, " + dy + "px)" },
+            { transform: "translate(0, 0)" }
+          ],
+          { duration: 240, easing: "cubic-bezier(0.23, 1, 0.32, 1)" }
+        );
+        card._rhFlipAnim = anim;
+        anim.onfinish = anim.oncancel = function () {
+          if (card._rhFlipAnim === anim) card._rhFlipAnim = null;
+        };
+      });
+    }
+  }
+
+  function syncNodeCardStatuses() {
+    var grid = document.querySelector(".workflow-node-grid");
+    if (!grid) return;
+    grid.querySelectorAll(".node-accordion-card").forEach(function (card) {
+      var bypassed = card.classList.contains("is-bypassed");
+      var missingRequired = false;
+      var hasValue = false;
+      if (!bypassed) {
+        card.querySelectorAll(".file-path[data-input-id]").forEach(function (input) {
+          var val = String(input.value || "").trim();
+          if (val) hasValue = true;
+          if (input.dataset.required === "true" && !val) missingRequired = true;
+        });
+        card.querySelectorAll(".prompt-value[data-input-id]").forEach(function (input) {
+          var val = String(input.value || "").trim();
+          if (val) hasValue = true;
+          if (input.dataset.required === "true" && !val) missingRequired = true;
+        });
+        card.querySelectorAll(".custom-value[data-input-id]").forEach(function (input) {
+          var val = String(input.value || "").trim();
+          if (val) hasValue = true;
+          if (input.dataset.required === "true" && !val) missingRequired = true;
+        });
+      }
+      card.classList.toggle("is-required-missing", missingRequired);
+      card.classList.toggle("is-filled", hasValue && !missingRequired);
+    });
+  }
+
   function jumpToInput(inputId) {
     var targetId = String(inputId || "").trim();
     if (!targetId) return;
     var card = Array.prototype.slice.call(document.querySelectorAll(".input-card[data-input-id]")).find(function (item) {
-      return String(item.dataset.inputId || "") === targetId;
+      if (String(item.dataset.inputId || "") === targetId) return true;
+      if (item.dataset.nodeId && String(item.dataset.nodeId) === targetId) return true;
+      var ids = String(item.dataset.inputIds || "").split(",");
+      return ids.indexOf(targetId) !== -1;
     });
     if (!card) return;
+    if (card.dataset && card.dataset.nodeId) toggleNodeAccordion(card.dataset.nodeId, true);
     var cardRect = card.getBoundingClientRect();
     var viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
     var safeTop = 18;
@@ -1283,6 +1624,7 @@
     if (!nodeId) return;
     var active = !isNodeBypassed(nodeId);
     setNodeBypassState(nodeId, active, true);
+    syncNodeCardStatuses();
     appState.workflowDirty = true;
     scheduleDraftSave();
     showToast(active ? "已旁路节点，本次提交会移除该节点" : "已恢复节点");
@@ -1429,6 +1771,7 @@
       if (megapixels && config.megapixels != null) megapixels.value = String(config.megapixels);
     });
     applyNodeBypassStates();
+    syncNodeCardStatuses();
   }
 
   function nextWorkflowNodeId() {
@@ -1647,19 +1990,40 @@
 
   function updateMediaInputConfig(inputItem, remove) {
     var config = appState.workflowInputConfig;
-    if (!config || config.mode !== "manual" || !Array.isArray(config.items)) return;
-    var items = config.items.filter(function (item) { return String(item && item.id || (item && item.node_id + ":" + item.field) || "") !== String(inputItem.id); });
-    if (!remove) items.push({
-      id: inputItem.id,
-      node_id: inputItem.node_id,
-      field: inputItem.field,
-      title: inputItem.title,
-      label: inputItem.title,
-      class_type: inputItem.class_type,
-      kind: "file",
-      required: true,
+    if (!config || config.mode !== "manual") return;
+    var targetNodeId = String(inputItem.node_id || (inputItem.id ? String(inputItem.id).split(":", 1)[0] : "")).trim();
+    var existingNodes = Array.isArray(config.nodes) ? config.nodes : [];
+    var existingItems = Array.isArray(config.items) ? config.items : [];
+    var nodes = existingNodes.filter(function (node) { return String(node && node.node_id || "").trim() !== targetNodeId; });
+    var items = existingItems.filter(function (item) {
+      var nid = String(item && item.node_id || (item && item.id ? String(item.id).split(":", 1)[0] : "")).trim();
+      return nid !== targetNodeId && String(item && item.id || "") !== String(inputItem.id);
     });
-    appState.workflowInputConfig = { mode: "manual", items: items };
+    if (!remove && targetNodeId) {
+      var fields = {};
+      if (inputItem.field) fields[inputItem.field] = { label: inputItem.title, kind: "file", required: true, options: [] };
+      nodes.push({
+        node_id: targetNodeId,
+        title: inputItem.title,
+        class_type: inputItem.class_type,
+        label: inputItem.title,
+        required: true,
+        order: nodes.length,
+        fields: fields
+      });
+      items.push({
+        id: inputItem.id,
+        node_id: targetNodeId,
+        field: inputItem.field,
+        title: inputItem.title,
+        node_label: inputItem.title,
+        label: inputItem.title,
+        class_type: inputItem.class_type,
+        kind: "file",
+        required: true
+      });
+    }
+    appState.workflowInputConfig = { mode: "manual", version: 2, nodes: nodes, items: items };
   }
 
   function updateMediaInputModalCopy() {
@@ -1716,6 +2080,7 @@
       });
     });
     updateMediaInputConfig({ id: nodeId + ":" + spec.field, node_id: nodeId, field: spec.field, title: "媒体输入 · " + spec.label, class_type: spec.classType }, false);
+    appState.expandedNodeId = nodeId;
     appState.mediaInputBusy = true;
     window.RHMotion.closeModal("mediaInputModal");
     var connectionSummary = connectionTargets.map(mediaInputConnectionTargetLabel).join("；");
@@ -1776,13 +2141,14 @@
     var pasteButton = kind === "image" ? '<button class="file-button paste-file-button" data-action="paste-file" data-input-id="' + esc(item.id) + '" type="button">粘贴图片</button>' : "";
     var hint = kind === "video" ? "拖入、选择或输入路径后预览视频" : (kind === "audio" ? "拖入、选择或输入路径后预览音频" : "拖入、⌘V 粘贴或点击“选择文件”查看图片");
     var socialSource = kind === "video" ? '<div class="video-source-row"><label class="video-url-field"><input class="social-video-url" data-input-id="' + esc(item.id) + '" type="url" aria-label="视频链接" placeholder="粘贴 Bilibili、X 或抖音视频链接（可选）" autocomplete="off" /></label><button class="file-button social-video-download-button" data-action="download-social-video" data-input-id="' + esc(item.id) + '" type="button">下载视频</button></div>' : "";
+    var isRequired = item.required !== false;
     return '<div class="file-input-layout"><div class="file-input-controls">' +
       '<div class="file-dropzone" data-action="pick-file" data-input-id="' + esc(item.id) + '" tabindex="0" role="group" aria-label="文件拖放区域">' +
       '<span class="file-drop-mark" aria-hidden="true">↓</span><span class="file-drop-copy"><strong class="file-drop-title">拖入文件到这里</strong><small class="file-drop-hint">' + hint + '</small></span>' +
       '<input class="file-picker" data-input-id="' + esc(item.id) + '" type="file" accept="' + accept + '" hidden />' + pasteButton + '</div>' +
-      '<div class="input-control-row"><input class="file-path" data-input-id="' + esc(item.id) + '" data-original-value="' + esc(String(item.default || "")) + '" type="text" placeholder="输入本机绝对路径（不会复制文件）" value="' + esc(/^(\/|[A-Za-z]:[\\/])/.test(String(item.default || "")) ? String(item.default || "") : "") + '" /><button class="file-button native-file-button" data-action="pick-native-file" data-input-id="' + esc(item.id) + '" type="button">选择文件</button><button class="file-button open-file-folder-button" data-action="open-file-folder" data-input-id="' + esc(item.id) + '" type="button" title="打开文件所在文件夹" aria-label="打开文件所在文件夹">打开文件</button></div>' + socialSource +
+      '<div class="input-control-row"><input class="file-path" data-input-id="' + esc(item.id) + '" data-required="' + (isRequired ? "true" : "false") + '" data-original-value="' + esc(String(item.default || "")) + '" type="text" placeholder="输入本机绝对路径（不会复制文件）" value="' + esc(/^(\/|[A-Za-z]:[\\/])/.test(String(item.default || "")) ? String(item.default || "") : "") + '" /><button class="file-button native-file-button" data-action="pick-native-file" data-input-id="' + esc(item.id) + '" type="button">选择文件</button><button class="file-button open-file-folder-button" data-action="open-file-folder" data-input-id="' + esc(item.id) + '" type="button" title="打开文件所在文件夹" aria-label="打开文件所在文件夹">打开文件</button></div>' + socialSource +
       '<div class="file-meta" data-meta-id="' + esc(item.id) + '">点击“选择文件”后，这里会显示本机绝对路径；输入文件不会复制到项目目录。</div></div>' +
-      '<figure class="file-preview" data-preview-id="' + esc(item.id) + '" data-expected-preview-kind="' + kind + '" draggable="true" title="拖动此预览到其他文件输入以替换" aria-label="' + label + '，可拖动到其他文件输入替换" hidden><div class="file-preview-caption"><figcaption>' + label + '</figcaption><span class="file-preview-dimensions" aria-label="图片分辨率" aria-live="polite" hidden></span></div><div class="file-preview-frame">' + mediaMarkup + '</div><div class="file-preview-name"></div></figure></div></div>';
+      '<figure class="file-preview" data-preview-id="' + esc(item.id) + '" data-expected-preview-kind="' + kind + '" draggable="true" title="拖动此预览到其他文件输入以替换" aria-label="' + label + '，可拖动到其他文件输入替换" hidden><div class="file-preview-caption"><figcaption>' + label + '</figcaption><span class="file-preview-dimensions" aria-label="图片分辨率" aria-live="polite" hidden></span></div><div class="file-preview-frame">' + mediaMarkup + '</div><div class="file-preview-name"></div></figure></div>';
   }
 
   var workflowConfigKinds = [
@@ -1795,21 +2161,105 @@
     return match ? match[1] : kind || "文本";
   }
 
+  function workflowConfigFieldKey(item) {
+    if (item && item.virtual) return item.kind === "resolution" ? "__resolution__" : (item.kind === "random_noise" ? "__random_noise__" : String(item.field || ""));
+    return String(item && item.field || "");
+  }
+
   function workflowConfigItemFromCatalog(item) {
+    var field = String(item.field || "");
+    var isModel = ["lora_name", "unet_name"].indexOf(field) !== -1;
+    var kind = isModel ? "text" : String(item.kind || "text");
     return {
-      id: String(item.id || ""), node_id: String(item.node_id || ""), field: String(item.field || ""),
+      id: String(item.id || ""), node_id: String(item.node_id || ""), field: field,
+      field_key: workflowConfigFieldKey(item),
       title: String(item.title || item.class_type || item.node_id || ""), class_type: String(item.class_type || ""),
-      label: String(item.label || item.title || item.field || item.node_id || ""), kind: ["lora_name", "unet_name"].indexOf(item.field) !== -1 ? "text" : String(item.kind || "text"),
-      required: Boolean(item.required), options: Array.isArray(item.options) ? item.options.slice() : [], order: 0,
+      label: String(item.label || item.field || item.title || item.node_id || ""), kind: kind,
+      required: Boolean(item.required), options: isModel ? [] : (Array.isArray(item.options) ? item.options.slice() : []), order: 0,
       virtual: Boolean(item.virtual), default: item.default == null ? "" : item.default,
       default_value: Object.prototype.hasOwnProperty.call(item, "default_value") ? item.default_value : (item.default == null ? "" : item.default)
     };
   }
 
-  function defaultWorkflowConfigItems(catalog) {
-    return (catalog || []).filter(function (item) {
-      return ["file", "prompt", "resolution", "random_noise"].indexOf(String(item.kind || "")) !== -1 || ["lora_name", "unet_name"].indexOf(item.field) !== -1;
-    }).map(workflowConfigItemFromCatalog);
+  function workflowConfigNodeCatalog(catalog) {
+    var map = {};
+    var list = [];
+    (catalog || []).forEach(function (raw) {
+      var item = workflowConfigItemFromCatalog(raw);
+      if (!item.node_id) return;
+      if (!map[item.node_id]) {
+        map[item.node_id] = {
+          node_id: item.node_id,
+          title: item.title || item.class_type || item.node_id,
+          class_type: item.class_type || "",
+          fields: []
+        };
+        list.push(map[item.node_id]);
+      }
+      map[item.node_id].fields.push(item);
+    });
+    return list;
+  }
+
+  function workflowConfigNodeFromGroup(nodeGroup, savedNode, legacyItems) {
+    var nodeTitle = nodeGroup.title || nodeGroup.class_type || nodeGroup.node_id;
+    var overrides = {};
+    var hasExplicitOverrides = false;
+    if (savedNode && savedNode.fields && typeof savedNode.fields === "object") {
+      Object.keys(savedNode.fields).forEach(function (key) {
+        overrides[key] = savedNode.fields[key];
+        hasExplicitOverrides = true;
+      });
+    } else if (Array.isArray(legacyItems) && legacyItems.length) {
+      legacyItems.forEach(function (item) {
+        var key = item.kind === "resolution" ? "__resolution__" : (item.kind === "random_noise" ? "__random_noise__" : String(item.field || ""));
+        if (key) {
+          overrides[key] = item;
+          hasExplicitOverrides = true;
+        }
+      });
+    }
+    var nodeLabel = nodeTitle;
+    if (savedNode && String(savedNode.label || "").trim()) {
+      nodeLabel = String(savedNode.label).trim();
+    } else if (Array.isArray(legacyItems) && legacyItems.length === 1) {
+      nodeLabel = cleanLegacyNodeLabel(legacyItems[0].label, nodeTitle, legacyItems[0].field);
+    }
+    var fields = nodeGroup.fields.map(function (base) {
+      var key = base.field_key;
+      var ov = overrides[key];
+      var isModel = ["lora_name", "unet_name"].indexOf(base.field) !== -1;
+      var kind = isModel ? "text" : String(ov && ov.kind || base.kind || "text");
+      var required = ov ? Boolean(ov.required) : (hasExplicitOverrides ? false : Boolean(base.required));
+      var fieldLabel = ov && String(ov.label || "").trim() ? String(ov.label).trim() : (base.virtual ? nodeLabel : (base.field || nodeLabel));
+      return Object.assign({}, base, {
+        label: fieldLabel,
+        kind: kind,
+        required: required,
+        options: isModel ? [] : (ov && Array.isArray(ov.options) ? ov.options.slice() : [])
+      });
+    });
+    if (savedNode && typeof savedNode.required === "boolean" && !hasExplicitOverrides) {
+      var primary = primaryNodeEntry(fields);
+      fields.forEach(function (field) { field.required = Boolean(savedNode.required && primary && field.id === primary.id); });
+    }
+    return {
+      node_id: nodeGroup.node_id,
+      title: nodeTitle,
+      class_type: nodeGroup.class_type || "",
+      label: nodeLabel,
+      required: fields.some(function (field) { return field.required; }),
+      expanded: false,
+      fields: fields
+    };
+  }
+
+  function defaultWorkflowConfigNodes(nodeCatalog) {
+    return (nodeCatalog || []).filter(function (group) {
+      return group.fields.some(function (item) {
+        return ["file", "prompt", "resolution", "random_noise"].indexOf(String(item.kind || "")) !== -1 || ["lora_name", "unet_name"].indexOf(item.field) !== -1;
+      });
+    }).map(function (group) { return workflowConfigNodeFromGroup(group, null, null); });
   }
 
   function workflowInputCatalogFallback() {
@@ -1833,28 +2283,8 @@
     var catalog = [];
     Object.keys(workflow).forEach(function (nodeId) {
       if (nodeId === "__rh_meta__") return;
-      var node = workflow[nodeId];
-      if (!node || typeof node !== "object" || !node.inputs || typeof node.inputs !== "object") return;
-      var title = String(node._meta && node._meta.title || node.class_type || nodeId);
-      var classType = String(node.class_type || "");
-      var lowerClassType = classType.toLowerCase();
-      if (lowerClassType === "resolutionselector") {
-        catalog.push({ id: nodeId + ":__resolution__", node_id: nodeId, field: "", title: title, class_type: classType, label: title, kind: "resolution", required: false, virtual: true });
-      }
-      if (lowerClassType === "randomnoise") {
-        catalog.push({ id: nodeId + ":__random_noise__", node_id: nodeId, field: "", title: title, class_type: classType, label: title, kind: "random_noise", required: false, virtual: true });
-      }
-      Object.keys(node.inputs).forEach(function (field) {
-        var value = node.inputs[field];
-        if (value !== null && typeof value === "object") return;
-        var id = nodeId + ":" + field;
-        var automaticItem = automatic[id] || {};
-        var kind = automaticItem.kind || (typeof value === "boolean" ? "boolean" : (typeof value === "number" ? "number" : "text"));
-        catalog.push({
-          id: id, node_id: nodeId, field: field, title: title, class_type: classType,
-          label: title + " · " + field, kind: kind, required: Boolean(automaticItem.required), default: value, default_value: value
-        });
-      });
+      var entries = workflowNodeScalarEntries(nodeId, workflow[nodeId], automatic);
+      entries.forEach(function (entry) { catalog.push(entry); });
     });
     return catalog;
   }
@@ -1864,15 +2294,30 @@
     return Array.isArray(catalog) && catalog.length ? catalog : workflowInputCatalogFallback();
   }
 
-  function renderWorkflowConfigFieldOptions() {
-    var editor = appState.configEditor;
-    if (!editor) return;
-    var nodeId = $("workflowConfigNode").value;
-    var fieldSelect = $("workflowConfigField");
-    var fields = editor.catalog.filter(function (item) { return item.node_id === nodeId; });
-    fieldSelect.innerHTML = fields.map(function (item) {
-      return '<option value="' + esc(item.id) + '">' + esc(item.field ? item.field + " · " + (item.kind === "text" ? "文本" : workflowConfigKindLabel(item.kind)) : workflowConfigKindLabel(item.kind)) + '</option>';
+  function renderWorkflowConfigSubparamMarkup(field, nodeIndex, fieldIndex) {
+    var modelType = window.RHModelSelect && window.RHModelSelect.typeForField(field.field);
+    var kindOptions = workflowConfigKinds.filter(function (entry) {
+      if (modelType) return entry[0] === "text";
+      return field.virtual ? ["resolution", "random_noise"].indexOf(entry[0]) !== -1 : ["resolution", "random_noise"].indexOf(entry[0]) === -1;
+    }).map(function (entry) {
+      return '<option value="' + esc(entry[0]) + '"' + (field.kind === entry[0] ? " selected" : "") + '>' + esc(modelType ? "收藏模型" : entry[1]) + '</option>';
     }).join("");
+    var options = field.kind === "select" && !modelType ? '<label class="workflow-config-options field-group"><span class="field-label">下拉选项（用逗号或换行分隔）</span><input data-config-action="field-options" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="text" value="' + esc((field.options || []).join(", ")) + '" placeholder="例如：low, medium, high" /></label>' : "";
+    var value = field.default_value == null ? "" : field.default_value;
+    var defaultControl;
+    if (field.virtual) {
+      defaultControl = '<input type="text" value="使用工作流默认值" disabled />';
+    } else if (modelType) {
+      defaultControl = window.RHModelSelect.markup(field.field, value, { "data-config-action": "field-default", "data-config-index": nodeIndex, "data-config-field-index": fieldIndex, "aria-label": field.label + "默认模型" });
+    } else if (field.kind === "boolean") {
+      defaultControl = '<span class="workflow-config-default-check"><input data-config-action="field-default" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="checkbox"' + ((value === true || value === "true" || value === 1) ? " checked" : "") + ' /><span>启用</span></span>';
+    } else if (field.kind === "prompt" || (typeof value === "string" && value.length > 140)) {
+      defaultControl = '<textarea data-config-action="field-default" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" rows="2">' + esc(value) + '</textarea>';
+    } else {
+      defaultControl = '<input data-config-action="field-default" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="' + (field.kind === "number" ? "number" : "text") + '"' + (field.kind === "number" ? ' step="any"' : "") + ' value="' + esc(value) + '" />';
+    }
+    return '<div class="workflow-config-subparam"><div class="workflow-config-subparam-head"><code class="workflow-config-subparam-name">' + esc(field.field || workflowConfigKindLabel(field.kind)) + '</code><label class="workflow-config-required"><span class="workflow-config-required-label">必填</span><input data-config-action="field-required" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="checkbox"' + (field.required ? " checked" : "") + ' /><span class="workflow-config-required-track" aria-hidden="true"></span></label></div>' +
+      '<div class="workflow-config-item-grid"><label class="field-group"><span class="field-label">参数名</span><input data-config-action="field-label" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="text" value="' + esc(field.label) + '" maxlength="160" /></label><label class="field-group"><span class="field-label">输入类型</span><select data-config-action="field-kind" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '">' + kindOptions + '</select></label><label class="field-group"><span class="field-label">默认值</span>' + defaultControl + '</label></div>' + options + '</div>';
   }
 
   function renderWorkflowConfigBuilder() {
@@ -1885,38 +2330,23 @@
     builder.classList.toggle("workflow-config-disabled", editor.mode !== "manual");
     items.classList.toggle("workflow-config-disabled", editor.mode !== "manual");
     var nodeSelect = $("workflowConfigNode");
-    var nodeIds = [];
-    editor.catalog.forEach(function (item) { if (nodeIds.indexOf(item.node_id) === -1) nodeIds.push(item.node_id); });
-    var currentNode = nodeSelect.value || nodeIds[0] || "";
-    nodeSelect.innerHTML = nodeIds.map(function (nodeId) {
-      var item = editor.catalog.find(function (entry) { return entry.node_id === nodeId; }) || {};
-      return '<option value="' + esc(nodeId) + '">' + esc(nodeId + " · " + (item.title || item.class_type || "节点")) + '</option>';
+    var addedNodeIds = {};
+    editor.nodes.forEach(function (node) { addedNodeIds[node.node_id] = true; });
+    var currentNode = nodeSelect.value || (editor.nodeCatalog[0] && editor.nodeCatalog[0].node_id) || "";
+    nodeSelect.innerHTML = editor.nodeCatalog.map(function (group) {
+      var suffix = "（" + group.fields.length + " 个参数" + (addedNodeIds[group.node_id] ? " · 已添加" : "") + "）";
+      return '<option value="' + esc(group.node_id) + '">' + esc(group.node_id + " · " + group.title + suffix) + '</option>';
     }).join("");
-    nodeSelect.value = nodeIds.indexOf(currentNode) !== -1 ? currentNode : (nodeIds[0] || "");
-    renderWorkflowConfigFieldOptions();
-    items.innerHTML = editor.items.length ? editor.items.map(function (item, index) {
-      var modelType = window.RHModelSelect && window.RHModelSelect.typeForField(item.field);
-      var kindOptions = workflowConfigKinds.filter(function (entry) {
-        if (modelType) return entry[0] === "text";
-        return item.virtual ? ["resolution", "random_noise"].indexOf(entry[0]) !== -1 : ["resolution", "random_noise"].indexOf(entry[0]) === -1;
-      }).map(function (entry) {
-        return '<option value="' + esc(entry[0]) + '"' + (item.kind === entry[0] ? " selected" : "") + '>' + esc(modelType ? "收藏模型" : entry[1]) + '</option>';
+    nodeSelect.value = editor.nodeCatalog.some(function (group) { return group.node_id === currentNode; }) ? currentNode : (editor.nodeCatalog[0] && editor.nodeCatalog[0].node_id || "");
+    items.innerHTML = editor.nodes.length ? editor.nodes.map(function (node, index) {
+      var fieldNames = node.fields.map(function (field) { return field.field || workflowConfigKindLabel(field.kind); }).join(", ");
+      var fieldsMarkup = node.fields.map(function (field, fieldIndex) {
+        return renderWorkflowConfigSubparamMarkup(field, index, fieldIndex);
       }).join("");
-      var options = item.kind === "select" && !modelType ? '<label class="workflow-config-options field-group"><span class="field-label">下拉选项（用逗号或换行分隔）</span><input data-config-action="options" data-config-index="' + index + '" type="text" value="' + esc((item.options || []).join(", ")) + '" placeholder="例如：low, medium, high" /></label>' : "";
-      var value = item.default_value == null ? "" : item.default_value;
-      var defaultControl;
-      if (modelType) {
-        defaultControl = window.RHModelSelect.markup(item.field, value, { "data-config-action": "default", "data-config-index": index, "aria-label": item.label + "默认模型" });
-      } else if (item.kind === "boolean") {
-        defaultControl = '<span class="workflow-config-default-check"><input data-config-action="default" data-config-index="' + index + '" type="checkbox"' + ((value === true || value === "true" || value === 1) ? " checked" : "") + ' /><span>启用</span></span>';
-      } else if (item.kind === "prompt" || (typeof value === "string" && value.length > 140)) {
-        defaultControl = '<textarea data-config-action="default" data-config-index="' + index + '" rows="2">' + esc(value) + '</textarea>';
-      } else {
-        defaultControl = '<input data-config-action="default" data-config-index="' + index + '" type="' + (item.kind === "number" ? "number" : "text") + '"' + (item.kind === "number" ? ' step="any"' : "") + ' value="' + esc(value) + '" />';
-      }
-      return '<div class="workflow-config-item"><div class="workflow-config-item-head"><div><div class="workflow-config-item-title" title="' + esc(item.title) + '">' + esc(item.label || item.title) + '</div><code class="workflow-config-item-id" title="' + esc(item.id) + '">' + esc(item.id) + '</code></div><button class="workflow-config-remove" type="button" data-config-action="remove" data-config-index="' + index + '">移除</button></div>' +
-        '<div class="workflow-config-item-grid"><div class="workflow-config-name-field field-group"><span class="field-label">显示名称</span><div class="workflow-config-name-control"><label class="workflow-config-required"><span class="workflow-config-required-label">必填</span><input data-config-action="required" data-config-index="' + index + '" type="checkbox"' + (item.required ? " checked" : "") + ' /><span class="workflow-config-required-track" aria-hidden="true"></span></label><input data-config-action="label" data-config-index="' + index + '" type="text" value="' + esc(item.label) + '" maxlength="160" /></div></div><label class="field-group"><span class="field-label">输入类型</span><select data-config-action="kind" data-config-index="' + index + '">' + kindOptions + '</select></label><label class="field-group"><span class="field-label">默认值</span>' + defaultControl + '</label></div>' + options + '</div>';
-    }).join("") : '<div class="workflow-config-empty">还没有选择输入字段。请从上方选择节点和字段后添加。</div>';
+      return '<div class="workflow-config-item workflow-config-node-card"><div class="workflow-config-item-head"><div><div class="workflow-config-node-title-row"><code class="workflow-config-node-id">' + esc(node.node_id) + '</code><div class="workflow-config-item-title" title="' + esc(node.title) + '">' + esc(node.label || node.title) + '</div></div><code class="workflow-config-item-id" title="' + esc(node.class_type + " · " + fieldNames) + '">' + esc((node.class_type || "节点") + " · " + node.fields.length + " 个参数：" + fieldNames) + '</code></div><div class="workflow-config-item-head-actions"><button class="workflow-config-toggle-fields" type="button" data-config-action="toggle-fields" data-config-index="' + index + '" aria-expanded="' + (node.expanded ? "true" : "false") + '">' + (node.expanded ? "收起参数" : "子参数设置") + '</button><button class="workflow-config-remove" type="button" data-config-action="remove" data-config-index="' + index + '">移除</button></div></div>' +
+        '<div class="workflow-config-node-row"><div class="workflow-config-name-field field-group"><span class="field-label">节点显示名称</span><div class="workflow-config-name-control"><label class="workflow-config-required"><span class="workflow-config-required-label">必填</span><input data-config-action="node-required" data-config-index="' + index + '" type="checkbox"' + (node.required ? " checked" : "") + ' /><span class="workflow-config-required-track" aria-hidden="true"></span></label><input data-config-action="node-label" data-config-index="' + index + '" type="text" value="' + esc(node.label) + '" maxlength="160" /></div></div></div>' +
+        '<div class="workflow-config-node-fields"' + (node.expanded ? "" : " hidden") + '>' + fieldsMarkup + '</div></div>';
+    }).join("") : '<div class="workflow-config-empty">还没有选择输入节点。请从上方选择节点后添加。</div>';
     if (window.RHModelSelect) window.RHModelSelect.hydrate(items, function () { return $("workflowRecordAccount").value || workflowModelAccount(); });
   }
 
@@ -1938,23 +2368,71 @@
   function workflowEditorConfigValue() {
     var editor = appState.configEditor;
     if (!editor || editor.mode !== "manual") return null;
-    return {
-      mode: "manual",
-      items: editor.items.map(function (item, index) { return Object.assign({}, item, { order: index }); })
-    };
+    var nodes = editor.nodes.map(function (node, index) {
+      var fields = {};
+      node.fields.forEach(function (field) {
+        fields[field.field_key] = {
+          label: field.label,
+          kind: field.kind,
+          required: Boolean(field.required),
+          options: Array.isArray(field.options) ? field.options.slice() : []
+        };
+      });
+      return {
+        node_id: node.node_id,
+        title: node.title,
+        class_type: node.class_type,
+        label: node.label,
+        required: node.fields.some(function (field) { return field.required; }),
+        order: index,
+        fields: fields
+      };
+    });
+    var items = [];
+    editor.nodes.forEach(function (node) {
+      node.fields.forEach(function (field) {
+        items.push(Object.assign({}, field, { node_label: node.label, order: items.length }));
+      });
+    });
+    return { mode: "manual", version: 2, nodes: nodes, items: items };
   }
 
   function prepareWorkflowConfigEditor() {
     var catalog = workflowInputCatalog();
+    var nodeCatalog = workflowConfigNodeCatalog(catalog);
+    var groupById = {};
+    nodeCatalog.forEach(function (group) { groupById[group.node_id] = group; });
     var saved = appState.workflowInputConfig && appState.workflowInputConfig.mode === "manual" ? appState.workflowInputConfig : null;
+    var nodes = [];
+    if (saved && Array.isArray(saved.nodes)) {
+      saved.nodes.forEach(function (savedNode) {
+        var nid = String(savedNode && savedNode.node_id || "").trim();
+        if (nid && groupById[nid]) nodes.push(workflowConfigNodeFromGroup(groupById[nid], savedNode, null));
+      });
+    } else if (saved && Array.isArray(saved.items)) {
+      var legacyByNode = {};
+      var legacyOrder = [];
+      saved.items.forEach(function (item) {
+        var nid = String(item && item.node_id || (item && String(item.id || "").split(":", 1)[0]) || "").trim();
+        if (!nid || !groupById[nid]) return;
+        if (!legacyByNode[nid]) {
+          legacyByNode[nid] = [];
+          legacyOrder.push(nid);
+        }
+        legacyByNode[nid].push(item);
+      });
+      legacyOrder.forEach(function (nid) {
+        nodes.push(workflowConfigNodeFromGroup(groupById[nid], null, legacyByNode[nid]));
+      });
+    } else {
+      nodes = defaultWorkflowConfigNodes(nodeCatalog);
+    }
     appState.configEditor = {
       catalog: catalog,
+      nodeCatalog: nodeCatalog,
       baseAnalysis: appState.analysis,
       mode: saved ? "manual" : "auto",
-      items: saved ? (Array.isArray(saved.items) ? saved.items : []).map(function (item) {
-        var catalogItem = catalog.find(function (entry) { return entry.id === item.id; });
-        return workflowConfigItemFromCatalog(Object.assign({}, catalogItem || {}, item));
-      }) : defaultWorkflowConfigItems(catalog)
+      nodes: nodes
     };
   }
 
@@ -1986,39 +2464,93 @@
 
   function updateWorkflowConfigItem(target, index) {
     var editor = appState.configEditor;
-    if (!editor || !editor.items[index]) return;
-    var item = editor.items[index];
+    if (!editor || !editor.nodes[index]) return;
+    var node = editor.nodes[index];
     var action = target.dataset.configAction;
-    if (action === "label") item.label = target.value;
-    if (action === "required") item.required = target.checked;
-    if (action === "kind") {
-      item.kind = target.value;
-      if (item.kind !== "select") item.options = [];
+    if (action === "node-label") {
+      node.label = target.value;
+      var card = target.closest(".workflow-config-node-card");
+      var titleEl = card && card.querySelector(".workflow-config-item-title");
+      if (titleEl) titleEl.textContent = node.label || node.title;
+      return;
     }
-    if (action === "options") item.options = target.value.split(/[\n,]/).map(function (value) { return value.trim(); }).filter(Boolean);
-    if (action === "default") {
+    if (action === "node-required") {
+      var checked = Boolean(target.checked);
+      node.required = checked;
+      if (!checked) {
+        node.fields.forEach(function (field) { field.required = false; });
+      } else if (!node.fields.some(function (field) { return field.required; })) {
+        var primary = primaryNodeEntry(node.fields);
+        if (primary) primary.required = true;
+      }
+      renderWorkflowConfigBuilder();
+      return;
+    }
+    var fieldIndex = Number(target.dataset.configFieldIndex);
+    var field = Number.isInteger(fieldIndex) ? node.fields[fieldIndex] : null;
+    if (!field) return;
+    if (action === "field-label") field.label = target.value;
+    if (action === "field-required") {
+      field.required = Boolean(target.checked);
+      node.required = node.fields.some(function (entry) { return entry.required; });
+      renderWorkflowConfigBuilder();
+    }
+    if (action === "field-kind") {
+      field.kind = target.value;
+      if (field.kind !== "select") field.options = [];
+    }
+    if (action === "field-options") field.options = target.value.split(/[\n,]/).map(function (value) { return value.trim(); }).filter(Boolean);
+    if (action === "field-default") {
       var value = target.type === "checkbox" ? target.checked : target.value;
-      if (item.kind === "number" && String(value).trim() !== "" && Number.isFinite(Number(value))) value = Number(value);
-      item.default_value = value;
-      item.default = value;
+      if (field.kind === "number" && String(value).trim() !== "" && Number.isFinite(Number(value))) value = Number(value);
+      field.default_value = value;
+      field.default = value;
     }
   }
 
   function addWorkflowConfigItem() {
     var editor = appState.configEditor;
     if (!editor || editor.mode !== "manual") return;
-    var item = editor.catalog.find(function (entry) { return entry.id === $("workflowConfigField").value; });
-    if (!item) return showToast("当前节点没有可配置字段", true);
-    if (editor.items.some(function (entry) { return entry.id === item.id; })) return showToast("这个输入字段已经添加", true);
-    editor.items.push(workflowConfigItemFromCatalog(item));
+    var nodeId = $("workflowConfigNode").value;
+    var group = editor.nodeCatalog.find(function (entry) { return entry.node_id === nodeId; });
+    if (!group) return showToast("当前工作流没有可配置节点", true);
+    if (editor.nodes.some(function (entry) { return entry.node_id === group.node_id; })) return showToast("这个输入节点已经添加", true);
+    var node = workflowConfigNodeFromGroup(group, null, null);
+    editor.nodes.push(node);
     renderWorkflowConfigBuilder();
-    showToast("已添加输入字段：" + (item.node_id ? item.node_id + " · " : "") + (item.field || item.label || item.id));
+    showToast("已添加输入节点：" + node.node_id + " · " + (node.label || node.title));
   }
 
   function inputTitleMarkup(item, fallbackTitle) {
     var nodeId = String(item && (item.node_id || item.id) || "").trim();
     var title = String(item && (item.title || fallbackTitle || item.class_type) || nodeId).trim();
     return '<div class="input-title-row">' + (nodeId ? '<code class="input-node-id" aria-label="节点编号 ' + esc(nodeId) + '">' + esc(nodeId) + '</code>' : '') + '<div class="input-title">' + esc(title) + '</div></div>';
+  }
+
+  function renderCustomParamMarkup(item, isSingleCustomNode) {
+    var value = item.default == null ? "" : String(item.default);
+    var kind = String(item.kind || "text").toLowerCase();
+    var control = "";
+    var modelType = window.RHModelSelect && window.RHModelSelect.typeForField(item.field);
+    var typeLabel = modelType === "lora" ? "LoRA" : (modelType === "diffusion" ? "扩散模型" : (item.kind || "text"));
+    var isWide = Boolean(modelType) || (kind === "text" && value.length > 80);
+    if (modelType) {
+      control = window.RHModelSelect.markup(item.field, value, { "class": "custom-value", "data-input-id": item.id, "data-required": item.required ? "true" : "false", "aria-label": item.label || item.title || item.field });
+    } else if (kind === "select") {
+      var options = Array.isArray(item.options) ? item.options : [];
+      control = '<select class="custom-value" data-input-id="' + esc(item.id) + '" data-required="' + (item.required ? "true" : "false") + '">' + options.map(function (option) {
+        return '<option value="' + esc(option) + '"' + (String(option) === value ? " selected" : "") + '>' + esc(option) + '</option>';
+      }).join("") + '</select>';
+    } else if (kind === "boolean") {
+      control = '<select class="custom-value custom-boolean" data-input-id="' + esc(item.id) + '" data-required="' + (item.required ? "true" : "false") + '"><option value="true"' + (value === "true" ? " selected" : "") + '>true</option><option value="false"' + (value !== "true" ? " selected" : "") + '>false</option></select>';
+    } else if (kind === "text" && value.length > 80) {
+      control = '<textarea class="custom-value" data-input-id="' + esc(item.id) + '" data-required="' + (item.required ? "true" : "false") + '" rows="3" placeholder="' + esc(item.required ? "请输入必填值" : "可选") + '">' + esc(value) + '</textarea>';
+    } else {
+      control = '<input class="custom-value" data-input-id="' + esc(item.id) + '" data-required="' + (item.required ? "true" : "false") + '" type="' + (kind === "number" ? "number" : "text") + '"' + (kind === "number" ? ' step="any" inputmode="decimal"' : '') + ' value="' + esc(value) + '" placeholder="' + esc(item.required ? "请输入必填值" : "可选") + '" />';
+    }
+    var displayName = isSingleCustomNode && item.label ? item.label : (item.field || item.label || item.id);
+    var fieldTag = item.field && displayName !== item.field ? '<code class="node-param-field">' + esc(item.field) + '</code>' : '';
+    return '<div class="node-param-item' + (isWide ? ' node-param-item-wide' : '') + '"><div class="node-param-head"><span class="field-label">' + esc(displayName) + (item.required ? ' <span class="required-mark">必填</span>' : '') + '</span><span class="node-param-kind">' + fieldTag + '<span>' + esc(typeLabel) + '</span></span></div><div class="custom-input-control">' + control + '</div></div>';
   }
 
   function renderAnalysis(analysis) {
@@ -2031,103 +2563,180 @@
     var randomNoise = analysis.random_noise_inputs || [];
     var resolutions = analysis.resolution_inputs || [];
     var customInputs = analysis.custom_inputs || [];
-    summary.hidden = false;
-    summary.innerHTML = '<div class="summary-item"><strong>' + mediaFiles.length + '</strong> 个媒体输入</div>' +
-      '<div class="summary-item"><strong>' + otherFiles.length + '</strong> 个其他文件输入</div>' +
-      '<div class="summary-item"><strong>' + prompts.length + '</strong> 个提示词节点</div>' +
-      '<div class="summary-item"><strong>' + resolutions.length + '</strong> 个尺寸节点</div>' +
-      '<div class="summary-item"><strong>' + randomNoise.length + '</strong> 个 RandomNoise</div>' +
-      '<div class="summary-item"><strong>' + customInputs.length + '</strong> 个自定义输入</div>' +
-      '<div class="summary-item bypass-summary"><strong>' + bypassedNodeList().length + '</strong> 个旁路节点</div>' +
-      '<div class="summary-item">已完成节点扫描</div>';
-    var html = "";
-    var inputNodes = files.map(function (item) { return { item: item, kind: isMediaInputItem(item) ? "media-file" : "file" }; }).concat(prompts.map(function (item) { return { item: item, kind: "prompt" }; })).concat(resolutions.map(function (item) { return { item: item, kind: "resolution" }; })).concat(randomNoise.map(function (item) { return { item: item, kind: "random-noise" }; })).concat(customInputs.map(function (item) { return { item: item, kind: "custom" }; }));
-    if (inputNodes.length) {
-      html += '<div class="input-jump-bar"><div class="input-jump-heading"><span>输入节点</span><small>点击标签快速定位</small></div><div class="input-jump-list">';
-      inputNodes.forEach(function (entry) {
-        var item = entry.item;
-        var icon = entry.kind === "media-file" ? "◉" : (entry.kind === "file" ? "▧" : (entry.kind === "prompt" ? "Aa" : (entry.kind === "resolution" ? "WH" : (entry.kind === "random-noise" ? "RN" : "CFG"))));
-        html += '<button class="input-jump-tag ' + entry.kind + '" type="button" data-action="jump-input" data-input-id="' + esc(item.id) + '" title="定位到 ' + esc(item.id) + '"><span class="input-jump-icon" aria-hidden="true">' + icon + '</span><span class="input-jump-title">' + esc(item.title || item.class_type) + '</span><code>' + esc(item.id) + '</code></button>';
-      });
-      html += '</div></div>';
+
+    var nodeGroupsMap = {};
+    var nodeGroups = [];
+    function ensureNodeGroup(nodeId, fallbackTitle, classType) {
+      var nid = String(nodeId || "").trim();
+      if (!nid) return null;
+      if (!nodeGroupsMap[nid]) {
+        var wfNode = appState.workflow && appState.workflow[nid];
+        var wfTitle = wfNode ? nodeDisplayTitle(nid, wfNode) : "";
+        nodeGroupsMap[nid] = {
+          node_id: nid,
+          title: String(fallbackTitle || wfTitle || classType || nid).trim(),
+          class_type: String(classType || (wfNode && wfNode.class_type) || "").trim(),
+          files: [],
+          prompts: [],
+          resolution: null,
+          randomNoise: null,
+          customs: [],
+          inputIds: []
+        };
+        nodeGroups.push(nodeGroupsMap[nid]);
+      } else {
+        if (!nodeGroupsMap[nid].class_type && classType) nodeGroupsMap[nid].class_type = String(classType);
+      }
+      return nodeGroupsMap[nid];
     }
+
+    if (Array.isArray(analysis.input_nodes) && analysis.input_nodes.length) {
+      analysis.input_nodes.forEach(function (meta) {
+        ensureNodeGroup(meta.node_id, meta.label || meta.title, meta.class_type);
+      });
+    }
+    mediaFiles.forEach(function (item) {
+      var group = ensureNodeGroup(item.node_id, item.node_label || item.title, item.class_type);
+      if (group) { group.files.push(item); group.inputIds.push(item.id); }
+    });
+    otherFiles.forEach(function (item) {
+      var group = ensureNodeGroup(item.node_id, item.node_label || item.title, item.class_type);
+      if (group) { group.files.push(item); group.inputIds.push(item.id); }
+    });
+    prompts.forEach(function (item) {
+      var group = ensureNodeGroup(item.node_id, item.node_label || item.title, item.class_type);
+      if (group) { group.prompts.push(item); group.inputIds.push(item.id); }
+    });
+    resolutions.forEach(function (item) {
+      var nid = String(item.node_id || item.id || "");
+      var group = ensureNodeGroup(nid, item.node_label || item.title || "尺寸", item.class_type || "ResolutionSelector");
+      if (group) { group.resolution = item; group.inputIds.push(String(item.id || nid)); }
+    });
+    randomNoise.forEach(function (item) {
+      var nid = String(item.node_id || item.id || "");
+      var group = ensureNodeGroup(nid, item.node_label || item.title || "RandomNoise", item.class_type || "RandomNoise");
+      if (group) { group.randomNoise = item; group.inputIds.push(String(item.id || nid)); }
+    });
+    customInputs.forEach(function (item) {
+      var group = ensureNodeGroup(item.node_id, item.node_label || item.title || item.label, item.class_type);
+      if (group) { group.customs.push(item); group.inputIds.push(item.id); }
+    });
+    nodeGroups = nodeGroups.filter(function (group) {
+      return group.files.length || group.prompts.length || group.resolution || group.randomNoise || group.customs.length;
+    });
+
+    if (appState.expandedNodeId && !nodeGroups.some(function (group) { return group.node_id === appState.expandedNodeId; })) {
+      appState.expandedNodeId = "";
+    }
+
+    summary.hidden = false;
+    summary.innerHTML = '<div class="summary-item"><strong>' + nodeGroups.length + '</strong> 个输入节点</div>' +
+      '<div class="summary-item"><strong>' + mediaFiles.length + '</strong> 个媒体输入</div>' +
+      '<div class="summary-item"><strong>' + prompts.length + '</strong> 个提示词</div>' +
+      '<div class="summary-item"><strong>' + (resolutions.length + randomNoise.length + customInputs.length) + '</strong> 个参数项</div>' +
+      '<div class="summary-item bypass-summary"><strong>' + bypassedNodeList().length + '</strong> 个旁路节点</div>';
+
+    var html = "";
     if (appState.workflow) {
       html += '<div class="media-input-toolbar"><div><strong>媒体输入</strong><span>图片可接入 MiniMax H3 或 Qwen Image 2.1；音频和视频接入 MiniMax H3。没有兼容节点时会作为独立输入添加。</span></div><button class="secondary-button button-compact media-input-add-button" type="button" data-action="add-media-input">＋ 添加媒体输入</button></div>';
     }
-    if (mediaFiles.length) {
-      html += '<div class="section-kicker media-input-section-label">媒体输入 · 图片 / 音频 / 视频</div>';
-      mediaFiles.forEach(function (item) {
-        var originalFileValue = String(item.default || "");
-        html += '<div class="input-card file-input-card media-input-card' + (isNodeBypassed(item.node_id) ? ' is-bypassed' : '') + '" data-input-id="' + esc(item.id) + '" data-node-id="' + esc(item.node_id) + '"><div class="input-card-head"><div class="input-card-label">' + inputTitleMarkup(item) + '<div class="input-card-subhead"><div class="input-type">' + esc(mediaKindLabel(mediaKindForInput(item)) + ' · ' + item.class_type) + '</div><span class="input-bypass-note" hidden>本次提交会移除该节点及其直接输出连线</span></div></div><div class="input-card-actions">' + mediaInputDeleteMarkup(item) + '<span class="field-code">' + esc(item.id) + '</span></div></div>' +
-          filePreviewMarkup({ id: item.id, default: originalFileValue, field: item.field, class_type: item.class_type });
-      });
-    }
-    if (otherFiles.length) {
-      html += '<div class="section-kicker">其他文件输入 · 必填</div>';
-      otherFiles.forEach(function (item) {
-        var originalFileValue = String(item.default || "");
-        html += '<div class="input-card file-input-card' + (isNodeBypassed(item.node_id) ? ' is-bypassed' : '') + '" data-input-id="' + esc(item.id) + '" data-node-id="' + esc(item.node_id) + '"><div class="input-card-head"><div class="input-card-label">' + inputTitleMarkup(item) + '<div class="input-card-subhead"><div class="input-type">' + esc(item.class_type) + '</div><span class="input-bypass-note" hidden>本次提交会移除该节点及其直接输出连线</span></div></div><div class="input-card-actions">' + bypassControlMarkup(item.id, item.node_id) + '<span class="field-code">' + esc(item.id) + '</span></div></div>' +
-          filePreviewMarkup({ id: item.id, default: originalFileValue, field: item.field, class_type: item.class_type });
-      });
-    }
-    if (prompts.length) {
-      html += '<div class="section-kicker prompt-section-label">提示词节点 · 可选</div>';
-      prompts.forEach(function (item) {
-        html += '<div class="input-card' + (isNodeBypassed(item.node_id) ? ' is-bypassed' : '') + '" data-input-id="' + esc(item.id) + '" data-node-id="' + esc(item.node_id) + '"><div class="input-card-head"><div class="input-card-label">' + inputTitleMarkup(item) + '<div class="input-card-subhead"><div class="input-type">' + esc(item.class_type) + '</div><span class="input-bypass-note" hidden>本次提交会移除该节点及其直接输出连线</span></div></div><div class="input-card-actions">' + bypassControlMarkup(item.id, item.node_id) + '<span class="field-code">' + esc(item.id) + '</span></div></div>' +
-          '<textarea class="prompt-value" data-input-id="' + esc(item.id) + '" placeholder="可以直接输入，也可以从下方加载 .txt">' + esc(item.default || "") + '</textarea>' +
-          '<div class="prompt-tools"><input class="prompt-picker" data-input-id="' + esc(item.id) + '" type="file" accept=".txt,text/plain" hidden /><button class="file-button" data-action="pick-prompt" data-input-id="' + esc(item.id) + '" type="button">加载 TXT</button><button class="file-button translate-prompt-button" data-action="translate-prompt" data-input-id="' + esc(item.id) + '" type="button"><span>翻译中文</span></button><span class="file-meta" data-prompt-meta-id="' + esc(item.id) + '">读取内容后仍可继续编辑</span></div></div>';
-      });
-    }
-    if (resolutions.length) {
-      html += '<div class="section-kicker resolution-section-label">尺寸节点 · 可编辑</div>';
-      resolutions.forEach(function (item) {
-        var aspect = resolutionAspectRatios.indexOf(String(item.aspect_ratio || "")) !== -1 ? String(item.aspect_ratio) : resolutionAspectRatios[0];
-        var megapixels = item.megapixels == null || item.megapixels === "" ? 0.4 : item.megapixels;
-        var options = (item.aspect_ratio_options || resolutionAspectRatios).map(function (option) {
-          return '<option value="' + esc(option) + '"' + (option === aspect ? ' selected' : '') + '>' + esc(option) + '</option>';
-        }).join("");
-        html += '<div class="input-card resolution-card' + (isNodeBypassed(item.node_id || item.id) ? ' is-bypassed' : '') + '" data-input-id="' + esc(item.id) + '" data-node-id="' + esc(item.node_id || item.id) + '"><div class="input-card-head"><div class="input-card-label">' + inputTitleMarkup(item, "尺寸") + '<div class="input-card-subhead"><div class="input-type">' + esc(item.class_type || "ResolutionSelector") + '</div><span class="input-bypass-note" hidden>本次提交会移除该节点及其直接输出连线</span></div></div><div class="input-card-actions">' + bypassControlMarkup(item.id, item.node_id || item.id) + '<span class="field-code">' + esc(item.id) + '</span></div></div>' +
-          '<div class="resolution-grid"><label class="field-group"><span class="field-label">宽高比例</span><select class="resolution-aspect" data-node-id="' + esc(item.node_id || item.id) + '">' + options + '</select></label>' +
-          '<div class="field-group resolution-megapixels-group"><div class="resolution-field-label"><span class="field-label">megapixels</span><button class="resolution-help" type="button" aria-label="查看 megapixels 分辨率参考" aria-expanded="false">?</button></div><input class="resolution-megapixels" data-node-id="' + esc(item.node_id || item.id) + '" type="number" min="0.1" max="4" step="0.1" inputmode="decimal" aria-label="megapixels" value="' + esc(megapixels) + '" /><div class="resolution-reference-popover" role="tooltip">' + resolutionReferenceMarkup(aspect) + '</div></div></div>' +
-          '<div class="file-meta">megapixels 范围 0.1–4</div></div>';
-      });
-    }
-    if (randomNoise.length) {
-      html += '<div class="section-kicker random-noise-section-label">RandomNoise · 可编辑</div>';
-      randomNoise.forEach(function (item) {
-        var seed = item.seed == null || item.seed === "" ? 0 : item.seed;
-        var mode = item.mode === "fixed" ? "fixed" : "randomize";
-        html += '<div class="input-card random-noise-card' + (isNodeBypassed(item.node_id || item.id) ? ' is-bypassed' : '') + '" data-input-id="' + esc(item.id) + '" data-node-id="' + esc(item.node_id || item.id) + '"><div class="input-card-head"><div class="input-card-label">' + inputTitleMarkup(item, "RandomNoise") + '<div class="input-card-subhead"><div class="input-type">' + esc(item.class_type || "RandomNoise") + '</div><span class="input-bypass-note" hidden>本次提交会移除该节点及其直接输出连线</span></div></div><div class="input-card-actions">' + bypassControlMarkup(item.id, item.node_id || item.id) + '<span class="field-code">' + esc(item.id) + '</span></div></div>' +
-          '<div class="random-noise-grid"><label class="field-group"><span class="field-label">随机种子</span><input class="random-noise-seed" data-node-id="' + esc(item.node_id || item.id) + '" type="number" inputmode="numeric" step="1" value="' + esc(seed) + '" /></label>' +
-          '<label class="field-group"><span class="field-label">模式</span><select class="random-noise-mode" data-node-id="' + esc(item.node_id || item.id) + '"><option value="fixed"' + (mode === "fixed" ? " selected" : "") + '>固定</option><option value="randomize"' + (mode === "randomize" ? " selected" : "") + '>随机</option></select></label></div>' +
-          '<div class="file-meta">导出或提交时写入 ' + esc(item.seed_field || "noise_seed") + ' 和 mode</div></div>';
-      });
-    }
-    if (customInputs.length) {
-      html += '<div class="section-kicker custom-input-section-label">' + (analysis.input_mode === "manual" ? '手动配置输入 · 按工作流库设置' : '模型参数') + '</div>';
-      customInputs.forEach(function (item) {
-        var value = item.default == null ? "" : String(item.default);
-        var kind = String(item.kind || "text").toLowerCase();
-        var control = "";
-        var modelType = window.RHModelSelect && window.RHModelSelect.typeForField(item.field);
-        var typeLabel = modelType === "lora" ? "LoRA" : (modelType === "diffusion" ? "扩散模型" : (item.kind || "text"));
-        if (modelType) {
-          control = window.RHModelSelect.markup(item.field, value, { "class": "custom-value", "data-input-id": item.id, "aria-label": item.label || item.title || item.field });
-        } else if (kind === "select") {
-          var options = Array.isArray(item.options) ? item.options : [];
-          control = '<select class="custom-value" data-input-id="' + esc(item.id) + '">' + options.map(function (option) {
-            return '<option value="' + esc(option) + '"' + (String(option) === value ? " selected" : "") + '>' + esc(option) + '</option>';
-          }).join("") + '</select>';
-        } else if (kind === "boolean") {
-          control = '<select class="custom-value custom-boolean" data-input-id="' + esc(item.id) + '"><option value="true"' + (value === "true" ? " selected" : "") + '>true</option><option value="false"' + (value !== "true" ? " selected" : "") + '>false</option></select>';
-        } else {
-          control = '<input class="custom-value" data-input-id="' + esc(item.id) + '" type="' + (kind === "number" ? "number" : "text") + '"' + (kind === "number" ? ' step="any" inputmode="decimal"' : '') + ' value="' + esc(value) + '" placeholder="' + esc(item.required ? "请输入必填值" : "可选") + '" />';
+    if (nodeGroups.length) {
+      html += '<div class="workflow-node-grid" role="list">';
+      nodeGroups.forEach(function (group) {
+        var nid = group.node_id;
+        var hasFile = group.files.length > 0;
+        var primaryFile = hasFile ? group.files[0] : null;
+        var isMedia = Boolean(primaryFile && isMediaInputItem(primaryFile));
+        var hasResolution = Boolean(group.resolution);
+        var hasRandomNoise = Boolean(group.randomNoise);
+        var hasPrompt = group.prompts.length > 0;
+        var bypassed = isNodeBypassed(nid);
+        var expanded = appState.expandedNodeId === nid;
+        var primaryInputId = group.inputIds[0] || nid;
+        var paramCount = group.files.length + group.prompts.length + (hasResolution ? 1 : 0) + (hasRandomNoise ? 1 : 0) + group.customs.length;
+        var kindClass = isMedia ? "node-kind-media" : (hasFile ? "node-kind-file" : (hasPrompt ? "node-kind-prompt" : (hasResolution ? "node-kind-resolution" : (hasRandomNoise ? "node-kind-noise" : "node-kind-custom"))));
+        var cardClasses = ["input-card", "node-accordion-card", kindClass];
+        if (hasFile) cardClasses.push("file-input-card");
+        if (isMedia) cardClasses.push("media-input-card");
+        if (hasResolution) cardClasses.push("resolution-card");
+        if (hasRandomNoise) cardClasses.push("random-noise-card");
+        if (!hasFile && !hasPrompt && !hasResolution && !hasRandomNoise) cardClasses.push("custom-input-card");
+        if (bypassed) cardClasses.push("is-bypassed");
+        if (expanded) cardClasses.push("is-expanded");
+
+        var nodeActionControl = isMedia ? mediaInputDeleteMarkup(primaryFile) : bypassControlMarkup(primaryInputId, nid);
+        var subTypeText = isMedia
+          ? (mediaKindLabel(mediaKindForInput(primaryFile)) + " · " + group.class_type)
+          : (group.class_type || "节点");
+        if (paramCount > 1) subTypeText += " · " + paramCount + " 个参数";
+
+        var bodyParts = [];
+        group.files.forEach(function (item) {
+          bodyParts.push(filePreviewMarkup({
+            id: item.id,
+            default: String(item.default || ""),
+            field: item.field,
+            class_type: item.class_type,
+            required: item.required
+          }));
+        });
+        group.prompts.forEach(function (item) {
+          var promptLabel = group.prompts.length > 1 || hasFile ? '<div class="node-sub-heading"><span class="field-label">' + esc(item.field || item.label || "提示词") + (item.required ? ' <span class="required-mark">必填</span>' : '') + '</span></div>' : '';
+          bodyParts.push(
+            '<div class="node-prompt-block">' + promptLabel +
+            '<textarea class="prompt-value" data-input-id="' + esc(item.id) + '" data-required="' + (item.required ? "true" : "false") + '" placeholder="可以直接输入，也可以从下方加载 .txt">' + esc(item.default || "") + '</textarea>' +
+            '<div class="prompt-tools"><input class="prompt-picker" data-input-id="' + esc(item.id) + '" type="file" accept=".txt,text/plain" hidden /><button class="file-button" data-action="pick-prompt" data-input-id="' + esc(item.id) + '" type="button">加载 TXT</button><button class="file-button translate-prompt-button" data-action="translate-prompt" data-input-id="' + esc(item.id) + '" type="button"><span>翻译中文</span></button><span class="file-meta" data-prompt-meta-id="' + esc(item.id) + '">读取内容后仍可继续编辑</span></div></div>'
+          );
+        });
+        if (hasResolution) {
+          var resItem = group.resolution;
+          var aspect = resolutionAspectRatios.indexOf(String(resItem.aspect_ratio || "")) !== -1 ? String(resItem.aspect_ratio) : resolutionAspectRatios[0];
+          var megapixels = resItem.megapixels == null || resItem.megapixels === "" ? 0.4 : resItem.megapixels;
+          var options = (resItem.aspect_ratio_options || resolutionAspectRatios).map(function (option) {
+            return '<option value="' + esc(option) + '"' + (option === aspect ? " selected" : "") + '>' + esc(option) + '</option>';
+          }).join("");
+          bodyParts.push(
+            '<div class="node-resolution-block"><div class="resolution-grid"><label class="field-group"><span class="field-label">宽高比例</span><select class="resolution-aspect" data-node-id="' + esc(nid) + '">' + options + '</select></label>' +
+            '<div class="field-group resolution-megapixels-group"><div class="resolution-field-label"><span class="field-label">megapixels</span><button class="resolution-help" type="button" aria-label="查看 megapixels 分辨率参考" aria-expanded="false">?</button></div><input class="resolution-megapixels" data-node-id="' + esc(nid) + '" type="number" min="0.1" max="4" step="0.1" inputmode="decimal" aria-label="megapixels" value="' + esc(megapixels) + '" /><div class="resolution-reference-popover" role="tooltip">' + resolutionReferenceMarkup(aspect) + '</div></div></div>' +
+            '<div class="file-meta">megapixels 范围 0.1–4</div></div>'
+          );
         }
-        html += '<div class="input-card custom-input-card' + (isNodeBypassed(item.node_id) ? ' is-bypassed' : '') + '" data-input-id="' + esc(item.id) + '" data-node-id="' + esc(item.node_id) + '"><div class="input-card-head"><div class="input-card-label">' + inputTitleMarkup(item, item.label || item.title || item.field) + '<div class="input-card-subhead"><div class="input-type">' + esc(typeLabel) + (item.required ? " · 必填" : " · 可选") + '</div><span class="input-bypass-note" hidden>本次提交会移除该节点及其直接输出连线</span></div></div><div class="input-card-actions">' + bypassControlMarkup(item.id, item.node_id) + '<span class="field-code">' + esc(item.id) + '</span></div></div>' +
-          '<div class="custom-input-control">' + control + '</div><div class="file-meta">节点字段：' + esc(item.node_id + ":" + item.field) + '</div></div>';
+        if (hasRandomNoise) {
+          var noiseItem = group.randomNoise;
+          var seed = noiseItem.seed == null || noiseItem.seed === "" ? 0 : noiseItem.seed;
+          var mode = noiseItem.mode === "fixed" ? "fixed" : "randomize";
+          bodyParts.push(
+            '<div class="node-noise-block"><div class="random-noise-grid"><label class="field-group"><span class="field-label">随机种子</span><input class="random-noise-seed" data-node-id="' + esc(nid) + '" type="number" inputmode="numeric" step="1" value="' + esc(seed) + '" /></label>' +
+            '<label class="field-group"><span class="field-label">模式</span><select class="random-noise-mode" data-node-id="' + esc(nid) + '"><option value="fixed"' + (mode === "fixed" ? " selected" : "") + '>固定</option><option value="randomize"' + (mode === "randomize" ? " selected" : "") + '>随机</option></select></label></div>' +
+            '<div class="file-meta">导出或提交时写入 ' + esc(noiseItem.seed_field || "noise_seed") + ' 和 mode</div></div>'
+          );
+        }
+        if (group.customs.length) {
+          var isSingleCustomNode = !hasFile && !hasPrompt && !hasResolution && !hasRandomNoise && group.customs.length === 1;
+          bodyParts.push(
+            '<div class="node-param-grid' + (isSingleCustomNode ? ' node-param-grid-single' : '') + '">' +
+            group.customs.map(function (item) { return renderCustomParamMarkup(item, isSingleCustomNode); }).join("") +
+            '</div>'
+          );
+        }
+
+        html += '<div class="' + cardClasses.join(" ") + '" role="listitem" data-input-id="' + esc(primaryInputId) + '" data-input-ids="' + esc(group.inputIds.join(",")) + '" data-node-id="' + esc(nid) + '">' +
+          '<div class="node-card-header">' +
+            '<button class="node-tile-trigger" type="button" data-action="toggle-node" data-node-id="' + esc(nid) + '" aria-expanded="' + (expanded ? "true" : "false") + '" title="' + esc(group.title + (group.class_type ? " · " + group.class_type : "")) + '">' +
+              '<span class="node-tile-dot" aria-hidden="true"></span>' +
+              '<span class="node-tile-name">' + esc(group.title) + '</span>' +
+              '<span class="node-expanded-heading">' + inputTitleMarkup({ node_id: nid, title: group.title, class_type: group.class_type }) + '<span class="input-card-subhead"><span class="input-type">' + esc(subTypeText) + '</span><span class="input-bypass-note" hidden>本次提交会移除该节点及其直接输出连线</span></span></span>' +
+              '<span class="node-tile-chevron" aria-hidden="true">▾</span>' +
+            '</button>' +
+            '<div class="input-card-actions node-expanded-actions">' + nodeActionControl + '</div>' +
+          '</div>' +
+          '<div class="node-card-collapse"><div class="node-card-collapse-inner"><div class="node-card-body">' + bodyParts.join("") + '</div></div></div>' +
+        '</div>';
       });
+      html += '</div>';
+    } else {
+      html += '<div class="empty-queue compact-empty"><strong>没有识别到可填写输入</strong><span>当前工作流没有需要在这里配置的输入节点。</span></div>';
     }
-    if (!files.length && !prompts.length && !resolutions.length && !randomNoise.length && !customInputs.length) html += '<div class="empty-queue compact-empty"><strong>没有识别到可填写输入</strong><span>当前工作流没有需要在这里配置的输入节点。</span></div>';
     inputs.innerHTML = html;
     if (window.RHModelSelect) window.RHModelSelect.hydrate(inputs, workflowModelAccount);
     inputs.hidden = false;
@@ -2135,6 +2744,7 @@
     syncSubmitRepeatControl(collectInputs());
     setProcessStep("inputs");
     applyNodeBypassStates();
+    syncNodeCardStatuses();
     files.forEach(function (item) {
       var value = String(item.default || "").trim();
       if (/^(\/|[A-Za-z]:[\\/])/.test(value) || appState.workflowSourceDir) previewLocalPath(item.id, value);
@@ -2168,6 +2778,7 @@
       appState.workflowAccountId = String(data.account_id || fallbackAccountId || "").trim();
       appState.workflowInputConfig = null;
       appState.workflowDirty = false;
+      appState.expandedNodeId = "";
       appState.analysis = data.analysis;
       setBypassedNodeMap(data.analysis && data.analysis.bypassed_nodes);
       renderAnalysis(data.analysis);
@@ -2224,6 +2835,7 @@
         ""
       ).trim();
       appState.workflowDirty = false;
+      appState.expandedNodeId = "";
       appState.analysis = effectiveWorkflowAnalysis(data.analysis || {}, appState.workflowInputConfig, appState.workflow);
       appState.analysis.input_catalog = Array.isArray(data.input_catalog) ? data.input_catalog : (Array.isArray(data.analysis && data.analysis.input_catalog) ? data.analysis.input_catalog : []);
       renderAnalysis(appState.analysis);
@@ -2260,6 +2872,7 @@
       appState.workflowAccountId = String(record.account_id || "").trim();
       appState.workflowInputConfig = record.input_config && typeof record.input_config === "object" ? record.input_config : null;
       appState.workflowDirty = false;
+      appState.expandedNodeId = "";
       appState.analysis = effectiveWorkflowAnalysis(data.analysis || {}, appState.workflowInputConfig, appState.workflow);
       setBypassedNodeMap(appState.analysis.bypassed_nodes);
       renderAnalysis(appState.analysis);
@@ -3019,6 +3632,7 @@
         zone.querySelector(".file-drop-hint").textContent = selected.preview_url ? "已从本机路径加载预览，可重新选择" : "路径已记录，可重新选择";
       }
       if (meta) meta.textContent = selected.preview_url ? selected.name + " · 已从本机路径加载预览" : selected.name + " · 路径已记录，不会复制文件";
+      syncNodeCardStatuses();
     }).catch(function () {
       // 工作流中的旧路径可能已经失效；保留路径，让用户可以直接替换它。
     });
@@ -3355,10 +3969,14 @@
       workflowEditor.baseAnalysis = analysis;
       workflowEditor.bypassedNodes = activeBypassed;
       if (appState.configEditor) {
+        var nextNodeCatalog = workflowConfigNodeCatalog(catalog);
+        var nextById = {};
+        nextNodeCatalog.forEach(function (group) { nextById[group.node_id] = group; });
         appState.configEditor.baseAnalysis = analysis;
         appState.configEditor.catalog = catalog;
-        appState.configEditor.items = appState.configEditor.items.filter(function (item) {
-          return catalog.some(function (entry) { return entry.id === item.id; });
+        appState.configEditor.nodeCatalog = nextNodeCatalog;
+        appState.configEditor.nodes = (appState.configEditor.nodes || []).filter(function (node) {
+          return Boolean(nextById[node.node_id]);
         });
         renderWorkflowConfigBuilder();
       }
@@ -3894,25 +4512,32 @@
       appState.configEditor.mode = this.value === "manual" ? "manual" : "auto";
       renderWorkflowConfigBuilder();
     });
-    $("workflowConfigNode").addEventListener("change", renderWorkflowConfigFieldOptions);
     $("workflowRecordAccount").addEventListener("change", function () {
       if (window.RHModelSelect) window.RHModelSelect.hydrate($("workflowConfigItems"), function () { return $("workflowRecordAccount").value || workflowModelAccount(); });
     });
     $("addWorkflowConfigItem").addEventListener("click", addWorkflowConfigItem);
     $("workflowConfigItems").addEventListener("click", function (event) {
       var target = event.target.closest("[data-config-action]");
-      if (!target || target.dataset.configAction !== "remove" || !appState.configEditor) return;
+      if (!target || !appState.configEditor) return;
+      var action = target.dataset.configAction;
       var index = Number(target.dataset.configIndex);
-      if (!Number.isInteger(index)) return;
-      appState.configEditor.items.splice(index, 1);
-      renderWorkflowConfigBuilder();
+      if (!Number.isInteger(index) || !appState.configEditor.nodes[index]) return;
+      if (action === "remove") {
+        appState.configEditor.nodes.splice(index, 1);
+        renderWorkflowConfigBuilder();
+        return;
+      }
+      if (action === "toggle-fields") {
+        appState.configEditor.nodes[index].expanded = !appState.configEditor.nodes[index].expanded;
+        renderWorkflowConfigBuilder();
+      }
     });
     ["input", "change"].forEach(function (eventName) {
       $("workflowConfigItems").addEventListener(eventName, function (event) {
         var target = event.target.closest("[data-config-action]");
-        if (!target || target.dataset.configAction === "remove") return;
+        if (!target || target.dataset.configAction === "remove" || target.dataset.configAction === "toggle-fields") return;
         updateWorkflowConfigItem(target, Number(target.dataset.configIndex));
-        if (eventName === "change" && target.dataset.configAction === "kind") renderWorkflowConfigBuilder();
+        if (eventName === "change" && target.dataset.configAction === "field-kind") renderWorkflowConfigBuilder();
       });
     });
     $("editWorkflowSnapshotButton").addEventListener("click", openWorkflowEditor);
@@ -3965,6 +4590,10 @@
       if (!trigger || !$("workflowInputs").contains(trigger)) return;
       var action = trigger.dataset.action;
       var inputId = trigger.dataset.inputId;
+      if (action === "toggle-node") {
+        toggleNodeAccordion(trigger.dataset.nodeId);
+        return;
+      }
       if (action === "toggle-bypass") {
         toggleNodeBypass(trigger.dataset.nodeId || String(inputId || "").split(":", 1)[0]);
         return;
@@ -4006,11 +4635,13 @@
     });
     $("workflowInputs").addEventListener("input", function (event) {
       if (event.target.classList.contains("random-noise-seed") || event.target.classList.contains("resolution-megapixels")) appState.workflowDirty = true;
+      syncNodeCardStatuses();
       scheduleDraftSave();
     });
     $("workflowInputs").addEventListener("change", function (event) {
       if (event.target.classList.contains("random-noise-mode") || event.target.classList.contains("resolution-aspect") || event.target.classList.contains("resolution-megapixels")) appState.workflowDirty = true;
       if (event.target.classList.contains("resolution-aspect")) updateResolutionReference(event.target.closest(".resolution-card"), event.target.value);
+      syncNodeCardStatuses();
       scheduleDraftSave();
     });
     $("workflowInputs").addEventListener("focusin", function (event) {

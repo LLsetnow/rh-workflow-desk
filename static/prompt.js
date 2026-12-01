@@ -1539,19 +1539,68 @@
     return values;
   }
   function workflowInputConfigWithMedia(config, workflow, fileInputs) {
-    if (!config || config.mode !== "manual" || !Array.isArray(config.items)) return config;
-    var items = config.items.filter(function (item) {
+    if (!config || config.mode !== "manual") return config;
+    var existingItems = Array.isArray(config.items) ? config.items : [];
+    var existingNodes = Array.isArray(config.nodes) ? config.nodes : [];
+    var nodes = [];
+    var seenNodes = {};
+    if (existingNodes.length) {
+      existingNodes.forEach(function (node) {
+        var nodeId = String(node && node.node_id || "").trim();
+        if (!nodeId || !workflow[nodeId] || seenNodes[nodeId]) return;
+        seenNodes[nodeId] = true;
+        nodes.push(JSON.parse(JSON.stringify(node)));
+      });
+    } else {
+      existingItems.forEach(function (item) {
+        var nodeId = String(item && item.node_id || "").trim();
+        var field = String(item && item.field || "").trim();
+        if (!nodeId || !workflow[nodeId] || !workflow[nodeId].inputs) return;
+        if (item.kind !== "resolution" && item.kind !== "random_noise" && !Object.prototype.hasOwnProperty.call(workflow[nodeId].inputs, field)) return;
+        if (!seenNodes[nodeId]) {
+          seenNodes[nodeId] = {
+            node_id: nodeId,
+            title: String(item.title || (workflow[nodeId]._meta && workflow[nodeId]._meta.title) || workflow[nodeId].class_type || nodeId),
+            class_type: String(item.class_type || workflow[nodeId].class_type || ""),
+            label: String(item.node_label || item.label || item.title || nodeId),
+            required: Boolean(item.required),
+            fields: {}
+          };
+          nodes.push(seenNodes[nodeId]);
+        }
+        var fieldKey = item.kind === "resolution" ? "__resolution__" : (item.kind === "random_noise" ? "__random_noise__" : field);
+        if (fieldKey) {
+          seenNodes[nodeId].fields[fieldKey] = {
+            label: String(item.label || ""),
+            kind: String(item.kind || "text"),
+            required: Boolean(item.required),
+            options: Array.isArray(item.options) ? item.options.slice() : []
+          };
+        }
+        if (item.required) seenNodes[nodeId].required = true;
+      });
+    }
+    var items = existingItems.filter(function (item) {
       var nodeId = String(item && item.node_id || "");
       var field = String(item && item.field || "");
       return workflow[nodeId] && workflow[nodeId].inputs && (item.kind === "resolution" || item.kind === "random_noise" || Object.prototype.hasOwnProperty.call(workflow[nodeId].inputs, field));
     });
-    var existing = {};
-    items.forEach(function (item) { existing[String(item.id || (item.node_id + ":" + item.field))] = true; });
+    var existingIds = {};
+    items.forEach(function (item) { existingIds[String(item.id || (item.node_id + ":" + item.field))] = true; });
     fileInputs.forEach(function (item) {
-      if (existing[item.id]) return;
-      items.push({ id: item.id, node_id: item.node_id, field: item.field, title: item.title, label: item.title, class_type: item.class_type, kind: "file", required: true });
+      var nodeId = String(item.node_id || "");
+      if (nodeId && !seenNodes[nodeId]) {
+        seenNodes[nodeId] = true;
+        var fields = {};
+        if (item.field) fields[item.field] = { label: item.title, kind: "file", required: true, options: [] };
+        nodes.push({ node_id: nodeId, title: item.title, class_type: item.class_type, label: item.title, required: true, fields: fields });
+      }
+      if (!existingIds[item.id]) {
+        existingIds[item.id] = true;
+        items.push({ id: item.id, node_id: item.node_id, field: item.field, title: item.title, node_label: item.title, label: item.title, class_type: item.class_type, kind: "file", required: true });
+      }
     });
-    return { mode: "manual", items: items };
+    return { mode: "manual", version: 2, nodes: nodes, items: items };
   }
   function importMinimaxMediaToTask() {
     var context = currentWorkflowContext();

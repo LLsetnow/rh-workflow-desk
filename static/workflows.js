@@ -456,36 +456,154 @@
     var match = configKinds.find(function (item) { return item[0] === kind; });
     return match ? match[1] : kind || "文本";
   }
+  function configFieldKey(item) {
+    if (item && item.virtual) return item.kind === "resolution" ? "__resolution__" : (item.kind === "random_noise" ? "__random_noise__" : String(item.field || ""));
+    return String(item && item.field || "");
+  }
   function configItemFromCatalog(item) {
+    var field = String(item.field || "");
+    var isModel = ["lora_name", "unet_name"].indexOf(field) !== -1;
+    var kind = isModel ? "text" : String(item.kind || "text");
     return {
-      id: String(item.id || ""), node_id: String(item.node_id || ""), field: String(item.field || ""),
+      id: String(item.id || ""), node_id: String(item.node_id || ""), field: field,
+      field_key: configFieldKey(item),
       title: String(item.title || item.class_type || item.node_id || ""), class_type: String(item.class_type || ""),
-      label: String(item.label || item.title || item.field || item.node_id || ""), kind: ["lora_name", "unet_name"].indexOf(item.field) !== -1 ? "text" : String(item.kind || "text"),
-      required: Boolean(item.required), options: Array.isArray(item.options) ? item.options.slice() : [], order: 0,
+      label: String(item.label || item.field || item.title || item.node_id || ""), kind: kind,
+      required: Boolean(item.required), options: isModel ? [] : (Array.isArray(item.options) ? item.options.slice() : []), order: 0,
       virtual: Boolean(item.virtual), default: item.default == null ? "" : item.default,
       default_value: Object.prototype.hasOwnProperty.call(item, "default_value") ? item.default_value : (item.default == null ? "" : item.default)
     };
   }
-  function defaultConfigItems(catalog) {
-    return (catalog || []).filter(function (item) {
-      return ["file", "prompt", "resolution", "random_noise"].indexOf(String(item.kind || "")) !== -1 || ["lora_name", "unet_name"].indexOf(item.field) !== -1;
-    }).map(configItemFromCatalog);
+  function configNodeCatalog(catalog) {
+    var map = {};
+    var list = [];
+    (catalog || []).forEach(function (raw) {
+      var item = configItemFromCatalog(raw);
+      if (!item.node_id) return;
+      if (!map[item.node_id]) {
+        map[item.node_id] = {
+          node_id: item.node_id,
+          title: item.title || item.class_type || item.node_id,
+          class_type: item.class_type || "",
+          fields: []
+        };
+        list.push(map[item.node_id]);
+      }
+      map[item.node_id].fields.push(item);
+    });
+    return list;
+  }
+  function primaryConfigField(fields) {
+    var priorities = ["file", "prompt", "resolution", "random_noise"];
+    for (var i = 0; i < priorities.length; i += 1) {
+      var found = (fields || []).find(function (item) { return item.kind === priorities[i]; });
+      if (found) return found;
+    }
+    var modelField = (fields || []).find(function (item) { return ["lora_name", "unet_name"].indexOf(item.field) !== -1; });
+    return modelField || (fields && fields[0]) || null;
+  }
+  function cleanLegacyConfigLabel(rawLabel, nodeTitle, field) {
+    var label = String(rawLabel || "").trim();
+    if (!label) return nodeTitle;
+    if (field && label === nodeTitle + " · " + field) return nodeTitle;
+    return label;
+  }
+  function configNodeFromGroup(nodeGroup, savedNode, legacyItems) {
+    var nodeTitle = nodeGroup.title || nodeGroup.class_type || nodeGroup.node_id;
+    var overrides = {};
+    var hasExplicitOverrides = false;
+    if (savedNode && savedNode.fields && typeof savedNode.fields === "object") {
+      Object.keys(savedNode.fields).forEach(function (key) {
+        overrides[key] = savedNode.fields[key];
+        hasExplicitOverrides = true;
+      });
+    } else if (Array.isArray(legacyItems) && legacyItems.length) {
+      legacyItems.forEach(function (item) {
+        var key = item.kind === "resolution" ? "__resolution__" : (item.kind === "random_noise" ? "__random_noise__" : String(item.field || ""));
+        if (key) {
+          overrides[key] = item;
+          hasExplicitOverrides = true;
+        }
+      });
+    }
+    var nodeLabel = nodeTitle;
+    if (savedNode && String(savedNode.label || "").trim()) {
+      nodeLabel = String(savedNode.label).trim();
+    } else if (Array.isArray(legacyItems) && legacyItems.length === 1) {
+      nodeLabel = cleanLegacyConfigLabel(legacyItems[0].label, nodeTitle, legacyItems[0].field);
+    }
+    var fields = nodeGroup.fields.map(function (base) {
+      var key = base.field_key;
+      var ov = overrides[key];
+      var isModel = ["lora_name", "unet_name"].indexOf(base.field) !== -1;
+      var kind = isModel ? "text" : String(ov && ov.kind || base.kind || "text");
+      var required = ov ? Boolean(ov.required) : (hasExplicitOverrides ? false : Boolean(base.required));
+      var fieldLabel = ov && String(ov.label || "").trim() ? String(ov.label).trim() : (base.virtual ? nodeLabel : (base.field || nodeLabel));
+      return Object.assign({}, base, {
+        label: fieldLabel,
+        kind: kind,
+        required: required,
+        options: isModel ? [] : (ov && Array.isArray(ov.options) ? ov.options.slice() : [])
+      });
+    });
+    if (savedNode && typeof savedNode.required === "boolean" && !hasExplicitOverrides) {
+      var primary = primaryConfigField(fields);
+      fields.forEach(function (field) { field.required = Boolean(savedNode.required && primary && field.id === primary.id); });
+    }
+    return {
+      node_id: nodeGroup.node_id,
+      title: nodeTitle,
+      class_type: nodeGroup.class_type || "",
+      label: nodeLabel,
+      required: fields.some(function (field) { return field.required; }),
+      expanded: false,
+      fields: fields
+    };
+  }
+  function defaultConfigNodes(nodeCatalog) {
+    return (nodeCatalog || []).filter(function (group) {
+      return group.fields.some(function (item) {
+        return ["file", "prompt", "resolution", "random_noise"].indexOf(String(item.kind || "")) !== -1 || ["lora_name", "unet_name"].indexOf(item.field) !== -1;
+      });
+    }).map(function (group) { return configNodeFromGroup(group, null, null); });
   }
   function createConfigEditor(record, analysis, inputConfig) {
     var catalog = analysis && Array.isArray(analysis.input_catalog) ? analysis.input_catalog : [];
+    var nodeCatalog = configNodeCatalog(catalog);
+    var groupById = {};
+    nodeCatalog.forEach(function (group) { groupById[group.node_id] = group; });
     var saved = inputConfig && inputConfig.mode === "manual" ? inputConfig : null;
+    var nodes = [];
+    if (saved && Array.isArray(saved.nodes)) {
+      saved.nodes.forEach(function (savedNode) {
+        var nid = String(savedNode && savedNode.node_id || "").trim();
+        if (nid && groupById[nid]) nodes.push(configNodeFromGroup(groupById[nid], savedNode, null));
+      });
+    } else if (saved && Array.isArray(saved.items)) {
+      var legacyByNode = {};
+      var legacyOrder = [];
+      saved.items.forEach(function (item) {
+        var nid = String(item && item.node_id || (item && String(item.id || "").split(":", 1)[0]) || "").trim();
+        if (!nid || !groupById[nid]) return;
+        if (!legacyByNode[nid]) {
+          legacyByNode[nid] = [];
+          legacyOrder.push(nid);
+        }
+        legacyByNode[nid].push(item);
+      });
+      legacyOrder.forEach(function (nid) {
+        nodes.push(configNodeFromGroup(groupById[nid], null, legacyByNode[nid]));
+      });
+    } else {
+      nodes = defaultConfigNodes(nodeCatalog);
+    }
     return {
       id: record ? record.id : "",
       record: record || {},
       catalog: catalog,
+      nodeCatalog: nodeCatalog,
       mode: saved ? "manual" : "auto",
-      items: saved && Array.isArray(saved.items) ? saved.items.map(function (item) {
-        var catalogItem = catalog.find(function (entry) { return entry.id === item.id; });
-        var merged = Object.assign({}, catalogItem || {}, item);
-        if (catalogItem && Object.prototype.hasOwnProperty.call(catalogItem, "default_value")) merged.default_value = catalogItem.default_value;
-        if (catalogItem && Object.prototype.hasOwnProperty.call(catalogItem, "default")) merged.default = catalogItem.default;
-        return configItemFromCatalog(merged);
-      }) : defaultConfigItems(catalog)
+      nodes: nodes
     };
   }
   function openConfig(id) {
@@ -497,6 +615,31 @@
       });
     }).catch(function (error) { showToast("读取输入配置失败：" + error.message, true); });
   }
+  function renderConfigSubparamMarkup(field, nodeIndex, fieldIndex) {
+    var modelType = window.RHModelSelect && window.RHModelSelect.typeForField(field.field);
+    var kindOptions = configKinds.filter(function (entry) {
+      if (modelType) return entry[0] === "text";
+      return field.virtual ? ["resolution", "random_noise"].indexOf(entry[0]) !== -1 : ["resolution", "random_noise"].indexOf(entry[0]) === -1;
+    }).map(function (entry) {
+      return '<option value="' + esc(entry[0]) + '"' + (field.kind === entry[0] ? " selected" : "") + '>' + esc(modelType ? "收藏模型" : entry[1]) + '</option>';
+    }).join("");
+    var options = field.kind === "select" && !modelType ? '<label class="workflow-config-options field-group"><span class="field-label">下拉选项（用逗号或换行分隔）</span><input data-config-action="field-options" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="text" value="' + esc((field.options || []).join(", ")) + '" placeholder="例如：low, medium, high" /></label>' : "";
+    var value = field.default_value == null ? "" : field.default_value;
+    var defaultControl;
+    if (field.virtual) {
+      defaultControl = '<input type="text" value="使用工作流默认值" disabled />';
+    } else if (modelType) {
+      defaultControl = window.RHModelSelect.markup(field.field, value, { "data-config-action": "field-default", "data-config-index": nodeIndex, "data-config-field-index": fieldIndex, "aria-label": field.label + "默认模型" });
+    } else if (field.kind === "boolean") {
+      defaultControl = '<span class="workflow-config-default-check"><input data-config-action="field-default" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="checkbox"' + ((value === true || value === "true" || value === 1) ? " checked" : "") + ' /><span>启用</span></span>';
+    } else if (field.kind === "prompt" || (typeof value === "string" && value.length > 140)) {
+      defaultControl = '<textarea data-config-action="field-default" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" rows="2">' + esc(value) + '</textarea>';
+    } else {
+      defaultControl = '<input data-config-action="field-default" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="' + (field.kind === "number" ? "number" : "text") + '"' + (field.kind === "number" ? ' step="any"' : "") + ' value="' + esc(value) + '" />';
+    }
+    return '<div class="workflow-config-subparam"><div class="workflow-config-subparam-head"><code class="workflow-config-subparam-name">' + esc(field.field || configKindLabel(field.kind)) + '</code><label class="workflow-config-required"><span class="workflow-config-required-label">必填</span><input data-config-action="field-required" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="checkbox"' + (field.required ? " checked" : "") + ' /><span class="workflow-config-required-track" aria-hidden="true"></span></label></div>' +
+      '<div class="workflow-config-item-grid"><label class="field-group"><span class="field-label">参数名</span><input data-config-action="field-label" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '" type="text" value="' + esc(field.label) + '" maxlength="160" /></label><label class="field-group"><span class="field-label">输入类型</span><select data-config-action="field-kind" data-config-index="' + nodeIndex + '" data-config-field-index="' + fieldIndex + '">' + kindOptions + '</select></label><label class="field-group"><span class="field-label">默认值</span>' + defaultControl + '</label></div>' + options + '</div>';
+  }
   function renderConfigBuilder() {
     var editor = state.configEditor;
     if (!editor) return;
@@ -507,81 +650,88 @@
     builder.classList.toggle("workflow-config-disabled", editor.mode !== "manual");
     items.classList.toggle("workflow-config-disabled", editor.mode !== "manual");
     var nodeSelect = $("workflowConfigNode");
-    var nodeIds = [];
-    editor.catalog.forEach(function (item) { if (nodeIds.indexOf(item.node_id) === -1) nodeIds.push(item.node_id); });
-    var currentNode = nodeSelect.value || nodeIds[0] || "";
-    nodeSelect.innerHTML = nodeIds.map(function (nodeId) {
-      var item = editor.catalog.find(function (entry) { return entry.node_id === nodeId; }) || {};
-      return '<option value="' + esc(nodeId) + '">' + esc(nodeId + " · " + (item.title || item.class_type || "节点")) + '</option>';
+    var addedNodeIds = {};
+    editor.nodes.forEach(function (node) { addedNodeIds[node.node_id] = true; });
+    var currentNode = nodeSelect.value || (editor.nodeCatalog[0] && editor.nodeCatalog[0].node_id) || "";
+    nodeSelect.innerHTML = editor.nodeCatalog.map(function (group) {
+      var suffix = "（" + group.fields.length + " 个参数" + (addedNodeIds[group.node_id] ? " · 已添加" : "") + "）";
+      return '<option value="' + esc(group.node_id) + '">' + esc(group.node_id + " · " + group.title + suffix) + '</option>';
     }).join("");
-    nodeSelect.value = nodeIds.indexOf(currentNode) !== -1 ? currentNode : (nodeIds[0] || "");
-    renderConfigFieldOptions();
-    items.innerHTML = editor.items.length ? editor.items.map(function (item, index) {
-      var modelType = window.RHModelSelect && window.RHModelSelect.typeForField(item.field);
-      var kindOptions = configKinds.filter(function (entry) {
-        if (modelType) return entry[0] === "text";
-        return item.virtual ? ["resolution", "random_noise"].indexOf(entry[0]) !== -1 : ["resolution", "random_noise"].indexOf(entry[0]) === -1;
-      }).map(function (entry) {
-        return '<option value="' + esc(entry[0]) + '"' + (item.kind === entry[0] ? " selected" : "") + '>' + esc(modelType ? "收藏模型" : entry[1]) + '</option>';
+    nodeSelect.value = editor.nodeCatalog.some(function (group) { return group.node_id === currentNode; }) ? currentNode : (editor.nodeCatalog[0] && editor.nodeCatalog[0].node_id || "");
+    items.innerHTML = editor.nodes.length ? editor.nodes.map(function (node, index) {
+      var fieldNames = node.fields.map(function (field) { return field.field || configKindLabel(field.kind); }).join(", ");
+      var fieldsMarkup = node.fields.map(function (field, fieldIndex) {
+        return renderConfigSubparamMarkup(field, index, fieldIndex);
       }).join("");
-      var options = item.kind === "select" && !modelType ? '<label class="workflow-config-options field-group"><span class="field-label">下拉选项（用逗号或换行分隔）</span><input data-config-action="options" data-config-index="' + index + '" type="text" value="' + esc((item.options || []).join(", ")) + '" placeholder="例如：low, medium, high" /></label>' : "";
-      var value = item.default_value == null ? "" : item.default_value;
-      var defaultControl;
-      if (modelType) {
-        defaultControl = window.RHModelSelect.markup(item.field, value, { "data-config-action": "default", "data-config-index": index, "aria-label": item.label + "默认模型" });
-      } else if (item.kind === "boolean") {
-        defaultControl = '<span class="workflow-config-default-check"><input data-config-action="default" data-config-index="' + index + '" type="checkbox"' + ((value === true || value === "true" || value === 1) ? " checked" : "") + ' /><span>启用</span></span>';
-      } else if (item.kind === "prompt" || (typeof value === "string" && value.length > 140)) {
-        defaultControl = '<textarea data-config-action="default" data-config-index="' + index + '" rows="2">' + esc(value) + '</textarea>';
-      } else {
-        defaultControl = '<input data-config-action="default" data-config-index="' + index + '" type="' + (item.kind === "number" ? "number" : "text") + '"' + (item.kind === "number" ? ' step="any"' : "") + ' value="' + esc(value) + '" />';
-      }
-      return '<div class="workflow-config-item"><div class="workflow-config-item-head"><div><div class="workflow-config-item-title" title="' + esc(item.title) + '">' + esc(item.label || item.title) + '</div><code class="workflow-config-item-id" title="' + esc(item.id) + '">' + esc(item.id) + '</code></div><button class="workflow-config-remove" type="button" data-config-action="remove" data-config-index="' + index + '">移除</button></div>' +
-        '<div class="workflow-config-item-grid"><div class="workflow-config-name-field field-group"><span class="field-label">显示名称</span><div class="workflow-config-name-control"><label class="workflow-config-required"><span class="workflow-config-required-label">必填</span><input data-config-action="required" data-config-index="' + index + '" type="checkbox"' + (item.required ? " checked" : "") + ' /><span class="workflow-config-required-track" aria-hidden="true"></span></label><input data-config-action="label" data-config-index="' + index + '" type="text" value="' + esc(item.label) + '" maxlength="160" /></div></div><label class="field-group"><span class="field-label">输入类型</span><select data-config-action="kind" data-config-index="' + index + '">' + kindOptions + '</select></label><label class="field-group"><span class="field-label">默认值</span>' + defaultControl + '</label></div>' + options + '</div>';
-    }).join("") : '<div class="workflow-config-empty">还没有选择输入字段。请从上方选择节点和字段后添加。</div>';
+      return '<div class="workflow-config-item workflow-config-node-card"><div class="workflow-config-item-head"><div><div class="workflow-config-node-title-row"><code class="workflow-config-node-id">' + esc(node.node_id) + '</code><div class="workflow-config-item-title" title="' + esc(node.title) + '">' + esc(node.label || node.title) + '</div></div><code class="workflow-config-item-id" title="' + esc(node.class_type + " · " + fieldNames) + '">' + esc((node.class_type || "节点") + " · " + node.fields.length + " 个参数：" + fieldNames) + '</code></div><div class="workflow-config-item-head-actions"><button class="workflow-config-toggle-fields" type="button" data-config-action="toggle-fields" data-config-index="' + index + '" aria-expanded="' + (node.expanded ? "true" : "false") + '">' + (node.expanded ? "收起参数" : "子参数设置") + '</button><button class="workflow-config-remove" type="button" data-config-action="remove" data-config-index="' + index + '">移除</button></div></div>' +
+        '<div class="workflow-config-node-row"><div class="workflow-config-name-field field-group"><span class="field-label">节点显示名称</span><div class="workflow-config-name-control"><label class="workflow-config-required"><span class="workflow-config-required-label">必填</span><input data-config-action="node-required" data-config-index="' + index + '" type="checkbox"' + (node.required ? " checked" : "") + ' /><span class="workflow-config-required-track" aria-hidden="true"></span></label><input data-config-action="node-label" data-config-index="' + index + '" type="text" value="' + esc(node.label) + '" maxlength="160" /></div></div></div>' +
+        '<div class="workflow-config-node-fields"' + (node.expanded ? "" : " hidden") + '>' + fieldsMarkup + '</div></div>';
+    }).join("") : '<div class="workflow-config-empty">还没有选择输入节点。请从上方选择节点后添加。</div>';
     if (window.RHModelSelect) window.RHModelSelect.hydrate(items, function () { return $("workflowRecordAccount").value; });
-  }
-  function renderConfigFieldOptions() {
-    var editor = state.configEditor;
-    if (!editor) return;
-    var nodeId = $("workflowConfigNode").value;
-    var fieldSelect = $("workflowConfigField");
-    var fields = editor.catalog.filter(function (item) { return item.node_id === nodeId; });
-    fieldSelect.innerHTML = fields.map(function (item) {
-      return '<option value="' + esc(item.id) + '">' + esc(item.field ? item.field + " · " + (item.kind === "text" ? "文本" : configKindLabel(item.kind)) : configKindLabel(item.kind)) + '</option>';
-    }).join("");
   }
   function addConfigItem() {
     var editor = state.configEditor;
     if (!editor || editor.mode !== "manual") return;
-    var item = editor.catalog.find(function (entry) { return entry.id === $("workflowConfigField").value; });
-    if (!item) return showToast("当前节点没有可配置字段", true);
-    if (editor.items.some(function (entry) { return entry.id === item.id; })) return showToast("这个输入字段已经添加", true);
-    editor.items.push(configItemFromCatalog(item));
+    var nodeId = $("workflowConfigNode").value;
+    var group = editor.nodeCatalog.find(function (entry) { return entry.node_id === nodeId; });
+    if (!group) return showToast("当前工作流没有可配置节点", true);
+    if (editor.nodes.some(function (entry) { return entry.node_id === group.node_id; })) return showToast("这个输入节点已经添加", true);
+    var node = configNodeFromGroup(group, null, null);
+    editor.nodes.push(node);
     renderConfigBuilder();
-    showToast("已添加输入字段：" + (item.node_id ? item.node_id + " · " : "") + (item.field || item.label || item.id));
+    showToast("已添加输入节点：" + node.node_id + " · " + (node.label || node.title));
   }
   function editorInputConfig() {
     var editor = state.configEditor;
     if (!editor) return state.editor && state.editor.inputConfig && typeof state.editor.inputConfig === "object" ? state.editor.inputConfig : null;
-    var items = editor.items.map(function (item, index) {
-      return Object.assign({}, item, { order: index });
+    if (editor.mode !== "manual") return { mode: "auto", version: 2, nodes: [], items: [] };
+    var nodes = editor.nodes.map(function (node, index) {
+      var fields = {};
+      node.fields.forEach(function (field) {
+        fields[field.field_key] = {
+          label: field.label,
+          kind: field.kind,
+          required: Boolean(field.required),
+          options: Array.isArray(field.options) ? field.options.slice() : []
+        };
+      });
+      return {
+        node_id: node.node_id,
+        title: node.title,
+        class_type: node.class_type,
+        label: node.label,
+        required: node.fields.some(function (field) { return field.required; }),
+        order: index,
+        fields: fields
+      };
     });
-    return { mode: editor.mode, items: editor.mode === "manual" ? items : [] };
+    var items = [];
+    editor.nodes.forEach(function (node) {
+      node.fields.forEach(function (field) {
+        items.push(Object.assign({}, field, { node_label: node.label, order: items.length }));
+      });
+    });
+    return { mode: "manual", version: 2, nodes: nodes, items: items };
   }
   function editorInputDefaults(inputConfig) {
-    if (!inputConfig || inputConfig.mode !== "manual" || !Array.isArray(inputConfig.items)) return [];
-    return inputConfig.items.filter(function (item) { return !item.virtual && item.field; }).map(function (item) {
-      return { node_id: item.node_id, field: item.field, default: item.default_value };
+    var editor = state.configEditor;
+    if (!editor || editor.mode !== "manual" || !Array.isArray(editor.nodes)) return [];
+    var defaults = [];
+    editor.nodes.forEach(function (node) {
+      (node.fields || []).forEach(function (field) {
+        if (!field.virtual && field.field) defaults.push({ node_id: node.node_id, field: field.field, default: field.default_value });
+      });
     });
+    return defaults;
   }
-  function updateConfigDefault(target, index, editor) {
-    if (!editor.items[index]) return;
-    var item = editor.items[index];
+  function updateConfigFieldDefault(target, nodeIndex, fieldIndex, editor) {
+    var node = editor.nodes[nodeIndex];
+    var field = node && node.fields[fieldIndex];
+    if (!field) return;
     var next = target.type === "checkbox" ? target.checked : target.value;
-    if (item.kind === "number" && String(next).trim() !== "" && Number.isFinite(Number(next))) next = Number(next);
-    item.default_value = next;
-    item.default = next;
+    if (field.kind === "number" && String(next).trim() !== "" && Number.isFinite(Number(next))) next = Number(next);
+    field.default_value = next;
+    field.default = next;
   }
   function exportWorkflow(id) {
     fetchWorkflow(id).then(function (data) {
@@ -1390,7 +1540,6 @@
       state.configEditor.mode = this.value === "manual" ? "manual" : "auto";
       renderConfigBuilder();
     });
-    $("workflowConfigNode").addEventListener("change", renderConfigFieldOptions);
     $("workflowRecordAccount").addEventListener("change", function () {
       if (window.RHModelSelect) window.RHModelSelect.hydrate($("workflowConfigItems"), function () { return $("workflowRecordAccount").value; });
     });
@@ -1399,33 +1548,72 @@
       var index = Number(event.target.dataset.configIndex);
       var editor = state.configEditor;
       var action = event.target.dataset.configAction;
-      if (!editor || !Number.isInteger(index) || !editor.items[index]) return;
-      if (action === "label") editor.items[index].label = event.target.value;
-      if (action === "options") editor.items[index].options = event.target.value.split(/[\n,]/).map(function (value) { return value.trim(); }).filter(Boolean);
-      if (action === "default") updateConfigDefault(event.target, index, editor);
+      if (!editor || !Number.isInteger(index) || !editor.nodes[index]) return;
+      var node = editor.nodes[index];
+      if (action === "node-label") {
+        node.label = event.target.value;
+        var card = event.target.closest(".workflow-config-node-card");
+        var titleEl = card && card.querySelector(".workflow-config-item-title");
+        if (titleEl) titleEl.textContent = node.label || node.title;
+        return;
+      }
+      var fieldIndex = Number(event.target.dataset.configFieldIndex);
+      var field = Number.isInteger(fieldIndex) ? node.fields[fieldIndex] : null;
+      if (!field) return;
+      if (action === "field-label") field.label = event.target.value;
+      if (action === "field-options") field.options = event.target.value.split(/[\n,]/).map(function (value) { return value.trim(); }).filter(Boolean);
+      if (action === "field-default") updateConfigFieldDefault(event.target, index, fieldIndex, editor);
     });
     $("workflowEditorModal").addEventListener("change", function (event) {
       var index = Number(event.target.dataset.configIndex);
       var editor = state.configEditor;
       var action = event.target.dataset.configAction;
-      if (!editor || !Number.isInteger(index) || !editor.items[index]) return;
-      if (action === "default") {
-        updateConfigDefault(event.target, index, editor);
+      if (!editor || !Number.isInteger(index) || !editor.nodes[index]) return;
+      var node = editor.nodes[index];
+      if (action === "node-required") {
+        var checked = Boolean(event.target.checked);
+        node.required = checked;
+        if (!checked) {
+          node.fields.forEach(function (field) { field.required = false; });
+        } else if (!node.fields.some(function (field) { return field.required; })) {
+          var primary = primaryConfigField(node.fields);
+          if (primary) primary.required = true;
+        }
+        renderConfigBuilder();
         return;
       }
-      if (action === "kind") {
-        editor.items[index].kind = event.target.value;
-        if (event.target.value !== "select") editor.items[index].options = [];
+      var fieldIndex = Number(event.target.dataset.configFieldIndex);
+      var field = Number.isInteger(fieldIndex) ? node.fields[fieldIndex] : null;
+      if (!field) return;
+      if (action === "field-default") {
+        updateConfigFieldDefault(event.target, index, fieldIndex, editor);
+        return;
+      }
+      if (action === "field-kind") {
+        field.kind = event.target.value;
+        if (event.target.value !== "select") field.options = [];
+        renderConfigBuilder();
+        return;
+      }
+      if (action === "field-required") {
+        field.required = Boolean(event.target.checked);
+        node.required = node.fields.some(function (entry) { return entry.required; });
         renderConfigBuilder();
       }
-      if (action === "required") editor.items[index].required = event.target.checked;
     });
     $("workflowConfigItems").addEventListener("click", function (event) {
-      var button = event.target.closest('[data-config-action="remove"]');
+      var button = event.target.closest("[data-config-action]");
       if (!button || !state.configEditor) return;
+      var action = button.dataset.configAction;
       var index = Number(button.dataset.configIndex);
-      if (Number.isInteger(index)) {
-        state.configEditor.items.splice(index, 1);
+      if (!Number.isInteger(index) || !state.configEditor.nodes[index]) return;
+      if (action === "remove") {
+        state.configEditor.nodes.splice(index, 1);
+        renderConfigBuilder();
+        return;
+      }
+      if (action === "toggle-fields") {
+        state.configEditor.nodes[index].expanded = !state.configEditor.nodes[index].expanded;
         renderConfigBuilder();
       }
     });

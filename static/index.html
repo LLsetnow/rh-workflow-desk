@@ -560,17 +560,16 @@
               <span class="field-label">输入识别模式</span>
               <select id="workflowConfigMode">
                 <option value="auto">自动识别文件、提示词、尺寸和 RandomNoise</option>
-                <option value="manual">手动选择需要在任务提交页显示的输入</option>
+                <option value="manual">手动选择需要在任务提交页显示的节点</option>
               </select>
             </label>
             <div id="workflowConfigBuilder" class="workflow-config-builder">
               <div class="workflow-config-builder-heading">
-                <div><strong>添加输入字段</strong><span>可以把任意标量节点字段加入任务提交面板。</span></div>
+                <div><strong>添加输入节点</strong><span>选择要显示在任务提交页的节点，展开后会呈现该节点的全部参数。</span></div>
               </div>
               <div class="workflow-config-add-grid">
                 <label class="field-group"><span class="field-label">节点</span><select id="workflowConfigNode"></select></label>
-                <label class="field-group"><span class="field-label">字段</span><select id="workflowConfigField"></select></label>
-                <button id="addWorkflowConfigItem" class="secondary-button button-compact" type="button">＋ 添加</button>
+                <button id="addWorkflowConfigItem" class="secondary-button button-compact" type="button">＋ 添加节点</button>
               </div>
             </div>
             <div id="workflowConfigItems" class="workflow-config-items"></div>

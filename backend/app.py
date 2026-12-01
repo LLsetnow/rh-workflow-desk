@@ -766,8 +766,21 @@ def inspect_workflow(workflow: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def workflow_input_catalog(workflow: dict[str, Any], analysis: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Return editable scalar inputs for a saved workflow configuration UI."""
+WORKFLOW_INPUT_CONFIG_VERSION = 2
+VIRTUAL_MANAGED_FIELDS: dict[str, set[str]] = {
+    "resolutionselector": {"aspect_ratio", "megapixels", "multiple"},
+    "randomnoise": {"noise_seed", "seed", "mode"},
+}
+
+
+def _node_display_title(node_id: str, node: dict[str, Any]) -> str:
+    return str((node.get("_meta") or {}).get("title") or node.get("class_type") or node_id)
+
+
+def _workflow_node_catalog_entries(
+    workflow: dict[str, Any], analysis: dict[str, Any] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return editable inputs grouped by node_id, excluding virtual-duplicated fields."""
     current = analysis or inspect_workflow(workflow)
     automatic: dict[str, dict[str, Any]] = {}
     for kind, key in (("file", "file_inputs"), ("prompt", "prompt_inputs")):
@@ -782,50 +795,143 @@ def workflow_input_catalog(workflow: dict[str, Any], analysis: dict[str, Any] | 
         if node_id:
             automatic[f"{node_id}:{WORKFLOW_VIRTUAL_FIELDS['random_noise']}"] = {"kind": "random_noise", "required": False}
 
-    catalog: list[dict[str, Any]] = []
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for node_id, node in workflow_nodes(workflow).items():
         if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
             continue
-        title = str(node.get("_meta", {}).get("title") or node.get("class_type") or node_id)
+        str_node_id = str(node_id)
+        title = _node_display_title(str_node_id, node)
         class_type = str(node.get("class_type") or "")
+        lower_class = class_type.lower()
+        managed_fields = VIRTUAL_MANAGED_FIELDS.get(lower_class, set())
+        entries: list[dict[str, Any]] = []
         for kind, virtual_field in WORKFLOW_VIRTUAL_FIELDS.items():
-            if kind == "resolution" and class_type.lower() == "resolutionselector":
-                input_id = f"{node_id}:{virtual_field}"
-                catalog.append({
-                    "id": input_id, "node_id": str(node_id), "field": "", "title": title,
-                    "class_type": class_type, "label": title, "kind": kind,
+            if kind == "resolution" and lower_class == "resolutionselector":
+                input_id = f"{str_node_id}:{virtual_field}"
+                entries.append({
+                    "id": input_id, "node_id": str_node_id, "field": "", "field_key": virtual_field,
+                    "title": title, "class_type": class_type, "label": title, "kind": kind,
                     "required": automatic.get(input_id, {}).get("required", False), "virtual": True,
+                    "default": "", "default_value": "", "model_type": "",
                 })
-            if kind == "random_noise" and class_type.lower() == "randomnoise":
-                input_id = f"{node_id}:{virtual_field}"
-                catalog.append({
-                    "id": input_id, "node_id": str(node_id), "field": "", "title": title,
-                    "class_type": class_type, "label": title, "kind": kind,
+            if kind == "random_noise" and lower_class == "randomnoise":
+                input_id = f"{str_node_id}:{virtual_field}"
+                entries.append({
+                    "id": input_id, "node_id": str_node_id, "field": "", "field_key": virtual_field,
+                    "title": title, "class_type": class_type, "label": title, "kind": kind,
                     "required": automatic.get(input_id, {}).get("required", False), "virtual": True,
+                    "default": "", "default_value": "", "model_type": "",
                 })
         for field, value in node["inputs"].items():
             if is_link(value) or isinstance(value, (list, dict, tuple)):
                 continue
-            input_id = f"{node_id}:{field}"
+            field_name = str(field)
+            if field_name in managed_fields:
+                continue
+            input_id = f"{str_node_id}:{field_name}"
             automatic_item = automatic.get(input_id, {})
+            model_type = model_input_type(field_name, value)
             kind = automatic_item.get("kind")
-            if not kind:
+            if model_type:
+                kind = "text"
+            elif not kind:
                 kind = "boolean" if isinstance(value, bool) else "number" if isinstance(value, (int, float)) else "text"
-            catalog.append({
-                "id": input_id, "node_id": str(node_id), "field": str(field), "title": title,
-                "class_type": class_type, "label": f"{title} · {field}",
-                "kind": kind,
-                "required": automatic_item.get("required", False), "default": display_value(value),
-                "default_value": value,
-                "model_type": model_input_type(str(field), value),
+            entries.append({
+                "id": input_id, "node_id": str_node_id, "field": field_name, "field_key": field_name,
+                "title": title, "class_type": class_type, "label": f"{title} · {field_name}",
+                "kind": kind, "required": automatic_item.get("required", False),
+                "default": display_value(value), "default_value": value,
+                "virtual": False, "model_type": model_type,
             })
+        if entries:
+            grouped[str_node_id] = entries
+    return grouped
+
+
+def _primary_node_entry(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick the primary input of a node (for node-level required binding)."""
+    for priority_kind in ("file", "prompt", "resolution", "random_noise"):
+        for entry in entries:
+            if entry.get("kind") == priority_kind:
+                return entry
+    for entry in entries:
+        if entry.get("model_type"):
+            return entry
+    return entries[0] if entries else None
+
+
+def _clean_legacy_node_label(raw_label: str, node_title: str, field: str) -> str:
+    label = str(raw_label or "").strip()
+    if not label:
+        return node_title
+    if field and label == f"{node_title} · {field}":
+        return node_title
+    return label
+
+
+def workflow_input_catalog(workflow: dict[str, Any], analysis: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Return editable scalar inputs for a saved workflow configuration UI."""
+    grouped = _workflow_node_catalog_entries(workflow, analysis)
+    catalog: list[dict[str, Any]] = []
+    for entries in grouped.values():
+        for entry in entries:
+            catalog.append({k: v for k, v in entry.items() if k != "field_key"})
     return catalog
+
+
+def _validate_field_override(
+    node_id: str,
+    node: dict[str, Any],
+    field_key: str,
+    raw: dict[str, Any],
+    entry: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any]]:
+    """Validate and normalize one field override belonging to a configured node."""
+    default_kind = (entry or {}).get("kind") or "text"
+    kind = str(raw.get("kind") or default_kind).strip().lower()
+    if (entry or {}).get("model_type"):
+        kind = "text"
+    if kind not in WORKFLOW_INPUT_KINDS:
+        raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"输入 {node_id}:{field_key} 的类型不支持：{kind}")
+    virtual_field = WORKFLOW_VIRTUAL_FIELDS.get(kind)
+    if kind in WORKFLOW_VIRTUAL_FIELDS:
+        node_class = str(node.get("class_type") or "").lower()
+        expected = "resolutionselector" if kind == "resolution" else "randomnoise"
+        if node_class != expected:
+            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"节点 {node_id} 不是有效的 {kind} 节点。")
+        canonical_key = virtual_field or field_key
+    else:
+        if not field_key or field_key not in (node.get("inputs") or {}):
+            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"找不到输入字段：{node_id}:{field_key}")
+        canonical_key = field_key
+    options = raw.get("options", [])
+    if kind == "select" and not (entry or {}).get("model_type"):
+        if not isinstance(options, list) or not options or any(not isinstance(option, (str, int, float, bool)) for option in options):
+            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"下拉输入 {node_id}:{canonical_key} 必须提供选项列表。")
+        options = [str(option) for option in options]
+    else:
+        options = []
+    override: dict[str, Any] = {
+        "kind": kind,
+        "required": bool(raw.get("required", (entry or {}).get("required", False))),
+        "options": options,
+    }
+    raw_label = str(raw.get("label") or "").strip()
+    if raw_label:
+        override["label"] = raw_label[:160]
+    return canonical_key, override
 
 
 def normalize_workflow_input_config(
     workflow: dict[str, Any], config: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Validate the optional per-library-workflow input configuration."""
+    """Validate and normalize per-workflow input configuration to node-level v2.
+
+    Accepts both node-level ``{"mode": "manual", "nodes": [...]}`` and legacy
+    field-level ``{"mode": "manual", "items": [...]}``, automatically merging
+    multiple legacy fields from the same node into a single node entry and
+    expanding every selected node to all of its editable scalar inputs.
+    """
     if config is None:
         return None
     if not isinstance(config, dict):
@@ -834,77 +940,234 @@ def normalize_workflow_input_config(
     if mode not in {"auto", "manual"}:
         raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", "工作流输入配置模式只能是 auto 或 manual。")
     if mode == "auto":
-        return {"mode": "auto", "items": []}
-    raw_items = config.get("items")
-    if not isinstance(raw_items, list):
-        raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", "手动输入配置必须是 items 列表。")
+        return {"mode": "auto", "version": WORKFLOW_INPUT_CONFIG_VERSION, "nodes": [], "items": []}
+
     nodes = workflow_nodes(workflow)
-    catalog = {str(item["id"]): item for item in workflow_input_catalog(workflow)}
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for position, raw in enumerate(raw_items):
-        if not isinstance(raw, dict):
-            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"第 {position + 1} 个输入配置不是对象。")
-        node_id = str(raw.get("node_id") or "").strip()
-        field = str(raw.get("field") or "").strip()
-        input_id = str(raw.get("id") or "").strip()
-        if not input_id and node_id:
-            input_id = f"{node_id}:{field or WORKFLOW_VIRTUAL_FIELDS.get(str(raw.get('kind') or '').strip(), '')}"
-        entry = catalog.get(input_id)
-        if entry:
-            node_id = str(entry["node_id"])
-            field = str(entry.get("field") or "")
-        if node_id not in nodes:
-            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"找不到输入配置节点：{node_id}")
-        kind = str(raw.get("kind") or (entry or {}).get("kind") or "text").strip().lower()
-        if (entry or {}).get("model_type"):
-            kind = "text"
-        if kind not in WORKFLOW_INPUT_KINDS:
-            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"输入 {input_id} 的类型不支持：{kind}")
-        virtual_field = WORKFLOW_VIRTUAL_FIELDS.get(kind)
-        if kind in WORKFLOW_VIRTUAL_FIELDS:
-            field = ""
-            input_id = f"{node_id}:{virtual_field}"
-            node_class = str(nodes[node_id].get("class_type") or "").lower()
-            expected = "resolutionselector" if kind == "resolution" else "randomnoise"
-            if node_class != expected:
-                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"节点 {node_id} 不是有效的 {kind} 节点。")
-        else:
-            if not field or field not in (nodes[node_id].get("inputs") or {}):
-                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"找不到输入字段：{node_id}:{field}")
-            input_id = f"{node_id}:{field}"
-        if input_id in seen:
-            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"输入配置重复：{input_id}")
-        seen.add(input_id)
-        options = raw.get("options", [])
-        if kind == "select":
-            if not isinstance(options, list) or not options or any(not isinstance(option, (str, int, float, bool)) for option in options):
-                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"下拉输入 {input_id} 必须提供选项列表。")
-            options = [str(option) for option in options]
-        else:
-            options = []
-        label = str(raw.get("label") or (entry or {}).get("label") or (entry or {}).get("title") or field or node_id).strip()
-        if not label:
-            label = input_id
-        items.append({
-            "id": input_id,
-            "node_id": node_id,
-            "field": field,
-            "title": str((entry or {}).get("title") or nodes[node_id].get("_meta", {}).get("title") or nodes[node_id].get("class_type") or node_id),
-            "class_type": str((entry or {}).get("class_type") or nodes[node_id].get("class_type") or ""),
-            "label": label[:160],
-            "kind": kind,
-            "required": bool(raw.get("required", (entry or {}).get("required", False))),
-            "options": options,
-            "default": display_value(
-                raw.get("default") if "default" in raw else (
-                    (nodes[node_id].get("inputs") or {}).get(field) if field else ""
+    grouped_catalog = _workflow_node_catalog_entries(workflow)
+    catalog_by_id = {
+        str(entry["id"]): entry
+        for entries in grouped_catalog.values()
+        for entry in entries
+    }
+
+    node_specs: list[dict[str, Any]] = []
+    if isinstance(config.get("nodes"), list):
+        seen_nodes: set[str] = set()
+        for position, raw_node in enumerate(config["nodes"]):
+            if not isinstance(raw_node, dict):
+                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"第 {position + 1} 个节点配置不是对象。")
+            node_id = str(raw_node.get("node_id") or raw_node.get("id") or "").strip()
+            if ":" in node_id:
+                node_id = node_id.split(":", 1)[0].strip()
+            if node_id not in nodes:
+                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"找不到输入配置节点：{node_id}")
+            if node_id in seen_nodes:
+                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"输入配置节点重复：{node_id}")
+            seen_nodes.add(node_id)
+            node = nodes[node_id]
+            node_title = _node_display_title(node_id, node)
+            entries = grouped_catalog.get(node_id, [])
+            entry_by_key = {str(entry["field_key"]): entry for entry in entries}
+            raw_fields = raw_node.get("fields")
+            if raw_fields is not None and not isinstance(raw_fields, dict):
+                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"节点 {node_id} 的 fields 配置必须是对象。")
+            overrides: dict[str, dict[str, Any]] = {}
+            override_order: list[str] = []
+            for raw_field_key, raw_field_cfg in (raw_fields or {}).items():
+                if not isinstance(raw_field_cfg, dict):
+                    raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"节点 {node_id} 的字段配置必须是对象。")
+                field_key = str(raw_field_key or "").strip()
+                entry = entry_by_key.get(field_key)
+                if entry is None:
+                    kind_hint = str(raw_field_cfg.get("kind") or "").strip().lower()
+                    if kind_hint in WORKFLOW_VIRTUAL_FIELDS:
+                        entry = entry_by_key.get(WORKFLOW_VIRTUAL_FIELDS[kind_hint])
+                canonical_key, validated = _validate_field_override(
+                    node_id, node, field_key, raw_field_cfg, entry,
                 )
-            ),
-            "virtual": bool((entry or {}).get("virtual")),
-            "order": position,
+                overrides[canonical_key] = validated
+                if canonical_key not in override_order:
+                    override_order.append(canonical_key)
+            node_label = str(raw_node.get("label") or node_title or node_id).strip()[:160] or node_id
+            node_required = raw_node.get("required")
+            if node_required is not None and not overrides:
+                primary = _primary_node_entry(entries)
+                if primary:
+                    pk = str(primary["field_key"])
+                    overrides[pk] = {
+                        "kind": str(primary["kind"]),
+                        "required": bool(node_required),
+                        "options": [],
+                    }
+                    override_order.append(pk)
+            node_specs.append({
+                "node_id": node_id,
+                "label": node_label,
+                "overrides": overrides,
+                "override_order": override_order,
+                "explicit_required": bool(node_required) if node_required is not None else None,
+            })
+    else:
+        raw_items = config.get("items")
+        if not isinstance(raw_items, list):
+            raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", "手动输入配置必须是 nodes 或 items 列表。")
+        seen_item_ids: set[str] = set()
+        merged_by_node: dict[str, dict[str, Any]] = {}
+        merged_order: list[str] = []
+        for position, raw in enumerate(raw_items):
+            if not isinstance(raw, dict):
+                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"第 {position + 1} 个输入配置不是对象。")
+            node_id = str(raw.get("node_id") or "").strip()
+            field = str(raw.get("field") or "").strip()
+            input_id = str(raw.get("id") or "").strip()
+            if not input_id and node_id:
+                input_id = f"{node_id}:{field or WORKFLOW_VIRTUAL_FIELDS.get(str(raw.get('kind') or '').strip(), '')}"
+            entry = catalog_by_id.get(input_id)
+            if entry:
+                node_id = str(entry["node_id"])
+                field = str(entry.get("field") or "")
+            elif not node_id and ":" in input_id:
+                node_id, field = input_id.split(":", 1)
+            if node_id not in nodes:
+                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"找不到输入配置节点：{node_id}")
+            node = nodes[node_id]
+            kind = str(raw.get("kind") or (entry or {}).get("kind") or "text").strip().lower()
+            field_key = WORKFLOW_VIRTUAL_FIELDS[kind] if kind in WORKFLOW_VIRTUAL_FIELDS else field
+            canonical_key, validated = _validate_field_override(node_id, node, field_key, raw, entry)
+            canonical_id = f"{node_id}:{canonical_key}"
+            if canonical_id in seen_item_ids:
+                raise RhCliError("INVALID_WORKFLOW_INPUT_CONFIG", f"输入配置重复：{canonical_id}")
+            seen_item_ids.add(canonical_id)
+            if node_id not in merged_by_node:
+                merged_by_node[node_id] = {
+                    "node_id": node_id,
+                    "raw_labels": [],
+                    "overrides": {},
+                    "override_order": [],
+                }
+                merged_order.append(node_id)
+            bucket = merged_by_node[node_id]
+            bucket["overrides"][canonical_key] = validated
+            bucket["override_order"].append(canonical_key)
+            bucket["raw_labels"].append((str(raw.get("label") or "").strip(), field))
+        for node_id in merged_order:
+            bucket = merged_by_node[node_id]
+            node = nodes[node_id]
+            node_title = _node_display_title(node_id, node)
+            if len(bucket["raw_labels"]) == 1:
+                raw_label, field = bucket["raw_labels"][0]
+                node_label = _clean_legacy_node_label(raw_label, node_title, field)[:160]
+            else:
+                node_label = node_title[:160]
+            node_specs.append({
+                "node_id": node_id,
+                "label": node_label or node_id,
+                "overrides": bucket["overrides"],
+                "override_order": bucket["override_order"],
+                "explicit_required": None,
+            })
+
+    normalized_nodes: list[dict[str, Any]] = []
+    expanded_items: list[dict[str, Any]] = []
+    for node_pos, spec in enumerate(node_specs):
+        node_id = spec["node_id"]
+        node = nodes[node_id]
+        node_title = _node_display_title(node_id, node)
+        class_type = str(node.get("class_type") or "")
+        node_label = spec["label"]
+        entries = grouped_catalog.get(node_id, [])
+        entry_by_key = {str(entry["field_key"]): entry for entry in entries}
+        overrides = spec["overrides"]
+        override_order = spec["override_order"]
+
+        # Order fields within a node: primary input first, then explicitly configured fields, then remaining scalar fields.
+        ordered_keys: list[str] = []
+        primary = _primary_node_entry(entries)
+        if primary and primary.get("kind") in {"file", "prompt", "resolution", "random_noise"}:
+            ordered_keys.append(str(primary["field_key"]))
+        for key in override_order:
+            if key not in ordered_keys and (key in entry_by_key or key in (node.get("inputs") or {})):
+                ordered_keys.append(key)
+        for entry in entries:
+            key = str(entry["field_key"])
+            if key not in ordered_keys:
+                ordered_keys.append(key)
+
+        node_items: list[dict[str, Any]] = []
+        clean_fields: dict[str, dict[str, Any]] = {}
+        for key in ordered_keys:
+            entry = entry_by_key.get(key)
+            override = overrides.get(key)
+            is_virtual = bool(entry.get("virtual")) if entry else key in WORKFLOW_VIRTUAL_FIELDS.values()
+            field_name = "" if is_virtual else (str(entry["field"]) if entry else key)
+            if override:
+                kind = override["kind"]
+                required = bool(override["required"])
+                options = list(override.get("options") or [])
+                custom_label = str(override.get("label") or "").strip()
+            else:
+                kind = str((entry or {}).get("kind") or "text")
+                # Non-overridden sibling fields are optional by default; only a primary
+                # file field with no explicit overrides defaults to its catalog required flag.
+                if overrides or spec["explicit_required"] is not None:
+                    required = False
+                else:
+                    required = bool((entry or {}).get("required", False))
+                options = []
+                custom_label = ""
+            if (entry or {}).get("model_type"):
+                kind = "text"
+                options = []
+            if custom_label:
+                item_label = custom_label
+            elif is_virtual or len(ordered_keys) == 1 or (primary and str(primary["field_key"]) == key and kind in {"file", "prompt"}):
+                item_label = node_label
+            else:
+                item_label = field_name or node_label
+            input_id = f"{node_id}:{key}"
+            current_value = "" if is_virtual else (node.get("inputs") or {}).get(field_name)
+            node_items.append({
+                "id": input_id,
+                "node_id": node_id,
+                "field": field_name,
+                "title": node_title,
+                "node_label": node_label,
+                "class_type": class_type,
+                "label": item_label[:160],
+                "kind": kind,
+                "required": required,
+                "options": options,
+                "default": display_value(current_value),
+                "virtual": is_virtual,
+                "order": len(expanded_items) + len(node_items),
+            })
+            if override or required:
+                field_record: dict[str, Any] = {
+                    "kind": kind,
+                    "required": required,
+                    "options": options,
+                }
+                if custom_label:
+                    field_record["label"] = custom_label[:160]
+                clean_fields[key] = field_record
+
+        expanded_items.extend(node_items)
+        normalized_nodes.append({
+            "node_id": node_id,
+            "title": node_title,
+            "class_type": class_type,
+            "label": node_label,
+            "required": any(bool(item["required"]) for item in node_items),
+            "order": node_pos,
+            "fields": clean_fields,
         })
-    return {"mode": "manual", "items": items}
+
+    return {
+        "mode": "manual",
+        "version": WORKFLOW_INPUT_CONFIG_VERSION,
+        "nodes": normalized_nodes,
+        "items": expanded_items,
+    }
 
 
 def prune_workflow_input_config_for_workflow(
@@ -921,25 +1184,44 @@ def prune_workflow_input_config_for_workflow(
         return config
     if str(config.get("mode") or "auto").strip().lower() != "manual":
         return config
-    raw_items = config.get("items")
-    if not isinstance(raw_items, list):
-        return config
     nodes = workflow_nodes(workflow)
-    kept: list[Any] = []
-    for item in raw_items:
-        if not isinstance(item, dict):
-            kept.append(item)
-            continue
-        node_id = str(item.get("node_id") or "").strip()
-        if not node_id:
-            input_id = str(item.get("id") or "").strip()
-            node_id = input_id.split(":", 1)[0] if ":" in input_id else ""
-        if node_id and node_id not in nodes:
-            continue
-        kept.append(item)
-    if len(kept) == len(raw_items):
-        return config
-    return {**config, "items": kept}
+    updated = dict(config)
+    changed = False
+
+    raw_nodes = config.get("nodes")
+    if isinstance(raw_nodes, list):
+        kept_nodes: list[Any] = []
+        for entry in raw_nodes:
+            if not isinstance(entry, dict):
+                kept_nodes.append(entry)
+                continue
+            node_id = str(entry.get("node_id") or entry.get("id") or "").strip()
+            if ":" in node_id:
+                node_id = node_id.split(":", 1)[0].strip()
+            if node_id and node_id not in nodes:
+                changed = True
+                continue
+            kept_nodes.append(entry)
+        updated["nodes"] = kept_nodes
+
+    raw_items = config.get("items")
+    if isinstance(raw_items, list):
+        kept_items: list[Any] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                kept_items.append(item)
+                continue
+            node_id = str(item.get("node_id") or "").strip()
+            if not node_id:
+                input_id = str(item.get("id") or "").strip()
+                node_id = input_id.split(":", 1)[0] if ":" in input_id else ""
+            if node_id and node_id not in nodes:
+                changed = True
+                continue
+            kept_items.append(item)
+        updated["items"] = kept_items
+
+    return updated if changed else config
 
 
 def task_replay_input_config(
@@ -948,8 +1230,8 @@ def task_replay_input_config(
     """Make every file input in a task snapshot available when replaying it.
 
     Older task snapshots can contain media nodes that were not included in
-    the workflow's manual input configuration. Keep the configured inputs,
-    but expose those omitted file inputs so the replay can provide local files
+    the workflow's manual input configuration. Keep the configured nodes,
+    but expose those omitted file nodes so the replay can provide local files
     for every media node still connected in the saved graph.
     """
     config = prune_workflow_input_config_for_workflow(workflow, config)
@@ -960,18 +1242,31 @@ def task_replay_input_config(
     if not normalized or normalized.get("mode") != "manual":
         return normalized
 
-    configured_ids = {str(item.get("id") or "") for item in normalized.get("items", [])}
-    catalog = {str(item.get("id") or ""): item for item in workflow_input_catalog(workflow)}
-    missing_file_inputs = [
-        item for item in catalog.values()
-        if item.get("kind") == "file" and str(item.get("id") or "") not in configured_ids
-    ]
-    if not missing_file_inputs:
+    configured_nodes = {str(item.get("node_id") or "") for item in normalized.get("nodes", [])}
+    missing_nodes: list[dict[str, Any]] = []
+    seen_missing: set[str] = set()
+    for item in workflow_input_catalog(workflow):
+        node_id = str(item.get("node_id") or "")
+        if item.get("kind") == "file" and node_id and node_id not in configured_nodes and node_id not in seen_missing:
+            seen_missing.add(node_id)
+            missing_nodes.append({
+                "node_id": node_id,
+                "label": str(item.get("title") or node_id),
+                "required": True,
+                "fields": {
+                    str(item.get("field") or ""): {
+                        "kind": "file",
+                        "required": True,
+                        "options": [],
+                    }
+                } if item.get("field") else {},
+            })
+    if not missing_nodes:
         return normalized
 
     return normalize_workflow_input_config(
         workflow,
-        {**normalized, "items": [*normalized["items"], *missing_file_inputs]},
+        {"mode": "manual", "nodes": [*normalized["nodes"], *missing_nodes]},
     )
 
 
@@ -1016,27 +1311,90 @@ def configured_workflow_analysis(
     """Replace automatic inputs with a saved manual configuration when enabled."""
     base = inspect_workflow(workflow)
     normalized = normalize_workflow_input_config(workflow, config)
-    if not normalized or normalized.get("mode") != "manual":
-        base["input_mode"] = "auto"
-        base["custom_inputs"] = base.get("model_inputs", [])
-        base["custom_input_count"] = len(base["custom_inputs"])
-        return base
     nodes = workflow_nodes(workflow)
+    grouped_catalog = _workflow_node_catalog_entries(workflow, base)
+
+    if not normalized or normalized.get("mode") != "manual":
+        result = dict(base)
+        result["input_mode"] = "auto"
+        detected_node_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for key in ("file_inputs", "prompt_inputs", "resolution_inputs", "random_noise_inputs", "model_inputs"):
+            for item in base.get(key) or []:
+                nid = str(item.get("node_id") or item.get("id") or "")
+                if nid and nid not in seen_ids:
+                    seen_ids.add(nid)
+                    detected_node_ids.append(nid)
+        covered_ids: set[str] = set()
+        for key in ("file_inputs", "prompt_inputs"):
+            for item in base.get(key) or []:
+                covered_ids.add(str(item.get("id") or ""))
+        custom_inputs: list[dict[str, Any]] = list(base.get("model_inputs") or [])
+        for item in custom_inputs:
+            covered_ids.add(str(item.get("id") or ""))
+        input_nodes: list[dict[str, Any]] = []
+        for nid in detected_node_ids:
+            node = nodes.get(nid) or {}
+            node_title = _node_display_title(nid, node)
+            class_type = str(node.get("class_type") or "")
+            entries = grouped_catalog.get(nid, [])
+            for entry in entries:
+                if entry.get("virtual") or str(entry["id"]) in covered_ids:
+                    continue
+                covered_ids.add(str(entry["id"]))
+                custom_inputs.append({
+                    "id": entry["id"],
+                    "node_id": nid,
+                    "field": entry["field"],
+                    "title": node_title,
+                    "node_label": node_title,
+                    "label": entry["field"],
+                    "class_type": class_type,
+                    "kind": entry["kind"],
+                    "model_type": entry.get("model_type") or "",
+                    "default": entry["default"],
+                    "required": False,
+                })
+            input_nodes.append({
+                "node_id": nid,
+                "title": node_title,
+                "label": node_title,
+                "class_type": class_type,
+                "required": any(bool(entry.get("required")) for entry in entries),
+                "param_count": len(entries),
+            })
+        result["custom_inputs"] = custom_inputs
+        result["custom_input_count"] = len(custom_inputs)
+        result["input_nodes"] = input_nodes
+        return result
+
     files: list[dict[str, Any]] = []
     prompts: list[dict[str, Any]] = []
     resolutions: list[dict[str, Any]] = []
     random_noise: list[dict[str, Any]] = []
     custom: list[dict[str, Any]] = []
+    param_counts: dict[str, int] = {}
     for item in normalized["items"]:
-        node = nodes[item["node_id"]]
+        nid = item["node_id"]
+        param_counts[nid] = param_counts.get(nid, 0) + 1
+        node = nodes[nid]
         inputs = node.get("inputs") or {}
         if item["kind"] == "resolution":
-            spec = resolution_spec(item["node_id"], node) or {}
-            spec.update({"title": item["label"], "required": item["required"], "config_id": item["id"]})
+            spec = resolution_spec(nid, node) or {}
+            spec.update({
+                "title": item["label"],
+                "node_label": item.get("node_label") or item["label"],
+                "required": item["required"],
+                "config_id": item["id"],
+            })
             resolutions.append(spec)
         elif item["kind"] == "random_noise":
-            spec = random_noise_spec(item["node_id"], node) or {}
-            spec.update({"title": item["label"], "config_id": item["id"]})
+            spec = random_noise_spec(nid, node) or {}
+            spec.update({
+                "title": item["label"],
+                "node_label": item.get("node_label") or item["label"],
+                "config_id": item["id"],
+            })
             random_noise.append(spec)
         elif item["kind"] == "file":
             files.append({**item, "default": display_value(inputs.get(item["field"]))})
@@ -1044,6 +1402,17 @@ def configured_workflow_analysis(
             prompts.append({**item, "default": display_value(inputs.get(item["field"]))})
         else:
             custom.append({**item, "default": display_value(inputs.get(item["field"]))})
+    input_nodes = [
+        {
+            "node_id": node_cfg["node_id"],
+            "title": node_cfg["title"],
+            "label": node_cfg["label"],
+            "class_type": node_cfg["class_type"],
+            "required": bool(node_cfg.get("required")),
+            "param_count": param_counts.get(node_cfg["node_id"], 0),
+        }
+        for node_cfg in normalized.get("nodes") or []
+    ]
     result = dict(base)
     result.update({
         "file_inputs": files,
@@ -1056,6 +1425,7 @@ def configured_workflow_analysis(
         "resolution_count": len(resolutions),
         "random_noise_count": len(random_noise),
         "custom_input_count": len(custom),
+        "input_nodes": input_nodes,
         "input_mode": "manual",
     })
     return result
@@ -1531,6 +1901,7 @@ class LocalStore:
         self._backfill_toolbox_manifests()
         self._backfill_manifest_features()
         self._migrate_legacy_workflow_files()
+        self._migrate_workflow_input_configs()
         self._backfill_registered_workflow_source_paths()
         self._backfill_usage_records()
 
@@ -2522,6 +2893,53 @@ class LocalStore:
                     if str(record.get("id") or "").strip() in moved_ids:
                         record["workflow_file"] = self._workflow_relative_file(str(record.get("id") or ""))
                 self._write_workflow_registry(records)
+
+    def _migrate_workflow_input_configs(self) -> None:
+        """Upgrade legacy field-level manual input_config records to node-level v2."""
+        records = self._read_workflow_registry()
+        if not records:
+            return
+        migrated_records: list[dict[str, Any]] = []
+        changed = False
+        for record in records:
+            if not isinstance(record, dict):
+                migrated_records.append(record)
+                continue
+            input_config = record.get("input_config")
+            workflow_id = str(record.get("id") or "").strip()
+            needs_migration = (
+                isinstance(input_config, dict)
+                and (
+                    input_config.get("version") != WORKFLOW_INPUT_CONFIG_VERSION
+                    or not isinstance(input_config.get("nodes"), list)
+                )
+            )
+            if not workflow_id or not needs_migration:
+                migrated_records.append(record)
+                continue
+            path = self._migrate_legacy_workflow_file(workflow_id, record)
+            if not path.is_file():
+                migrated_records.append(record)
+                continue
+            try:
+                workflow = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(workflow, dict):
+                    migrated_records.append(record)
+                    continue
+                pruned = prune_workflow_input_config_for_workflow(workflow, input_config)
+                normalized = normalize_workflow_input_config(workflow, pruned)
+            except (OSError, ValueError, RhCliError):
+                migrated_records.append(record)
+                continue
+            if normalized != input_config:
+                updated = dict(record)
+                updated["input_config"] = normalized
+                migrated_records.append(updated)
+                changed = True
+            else:
+                migrated_records.append(record)
+        if changed:
+            self._write_workflow_registry(migrated_records)
 
     def _migrate_workflow_library_packages(self) -> None:
         """Move registered flat workflow files into three-file packages.

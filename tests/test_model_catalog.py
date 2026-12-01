@@ -167,12 +167,12 @@ def test_model_inputs_are_automatic_and_preserve_manual_configuration():
         "3": {"class_type": "LinkedInput", "inputs": {"lora_name": ["1", 0]}},
     }
     automatic = configured_workflow_analysis(workflow, None)
-    assert [item["id"] for item in automatic["custom_inputs"]] == ["1:lora_name", "2:unet_name"]
+    assert [item["id"] for item in automatic["custom_inputs"]] == ["1:lora_name", "2:unet_name", "1:strength_model"]
     assert automatic["custom_inputs"][0]["label"] == "Load LoRA · lora_name"
     assert {item["model_type"] for item in workflow_input_catalog(workflow) if item.get("model_type")} == {"lora", "diffusion"}
     config = {"mode": "manual", "items": [{"id": "1:lora_name", "kind": "select", "options": ["old.safetensors"]}]}
     manual = configured_workflow_analysis(workflow, config)
-    assert [item["id"] for item in manual["custom_inputs"]] == ["1:lora_name"]
+    assert [item["id"] for item in manual["custom_inputs"]] == ["1:lora_name", "1:strength_model"]
     values = normalize_custom_input_values(workflow, manual, {"1:lora_name": "new-favorite.safetensors"})
     apply_custom_input_values(workflow, values)
     assert workflow["1"]["inputs"]["lora_name"] == "new-favorite.safetensors"

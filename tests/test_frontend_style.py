@@ -55,12 +55,16 @@ def test_submit_page_exposes_task_name_for_output_prefix_and_task_list_title():
 
 def test_submit_input_jump_tags_scroll_to_matching_cards():
     script = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
+    styles = (STATIC_ROOT / "app.css").read_text(encoding="utf-8")
 
-    assert 'data-action="jump-input"' in script
+    assert 'data-action="toggle-node"' in script
+    assert "function toggleNodeAccordion(nodeId, forceExpand)" in script
     assert 'querySelectorAll(".input-card[data-input-id]")' in script
     assert 'window.scrollTo({ top: nextScroll, behavior: "smooth" });' in script
     assert 'querySelector(".submit-workspace-tabs-sticky")' in script
     assert "String(item.dataset.inputId || \"\") === targetId" in script
+    assert ".workflow-node-grid { display: grid; grid-template-columns: repeat(auto-fill," in styles
+    assert ".node-accordion-card.is-expanded { grid-column: 1 / -1;" in styles
 
 
 def test_all_input_titles_show_the_actual_node_id():
@@ -68,9 +72,7 @@ def test_all_input_titles_show_the_actual_node_id():
     styles = (STATIC_ROOT / "app.css").read_text(encoding="utf-8")
 
     assert "function inputTitleMarkup(item, fallbackTitle)" in script
-    assert "inputTitleMarkup(item)" in script
-    assert "inputTitleMarkup(item, \"尺寸\")" in script
-    assert 'inputTitleMarkup(item, item.label || item.title || item.field)' in script
+    assert "inputTitleMarkup({ node_id: nid, title: group.title, class_type: group.class_type })" in script
     assert ".input-card .input-node-id" in styles
     assert ".input-card .input-title" in styles
 
@@ -911,7 +913,8 @@ def test_workflow_input_defaults_are_limited_to_manual_items():
     script = (STATIC_ROOT / "workflows.js").read_text(encoding="utf-8")
     styles = (STATIC_ROOT / "workflows.css").read_text(encoding="utf-8")
     assert "自动识别模式只读取工作流原始输入" in markup
-    assert 'data-config-action="default"' in script
+    assert 'id="workflowConfigField"' not in markup
+    assert 'data-config-action="field-default"' in script
     assert 'input_defaults: editor.mode === "manual"' in script
     assert '<span class="field-label">默认值</span>' in script
     assert "workflow-config-name-control" in script
@@ -1015,8 +1018,9 @@ def test_task_submit_exposes_the_workflow_input_configuration_editor():
     assert "function renderWorkflowConfigBuilder()" in script
     assert "function prepareWorkflowConfigEditor()" in script
     assert "function workflowEditorConfigValue()" in script
-    assert 'showToast("已添加输入字段："' in script
-    assert 'showToast("已添加输入字段："' in workflows_script
+    assert 'id="workflowConfigField"' not in markup
+    assert 'showToast("已添加输入节点："' in script
+    assert 'showToast("已添加输入节点："' in workflows_script
     assert "appState.workflowInputConfig = config;" in script
     assert 'analysis["input_catalog"] = workflow_input_catalog(saved_workflow, analysis)' in server
     assert '"input_catalog": workflow_input_catalog(workflow)' in app_source

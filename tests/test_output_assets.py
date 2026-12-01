@@ -898,8 +898,7 @@ def test_workflow_video_inputs_render_a_streamed_local_preview():
     assert '<video controls preload="metadata" playsinline></video>' in script
     assert '<img alt="" draggable="false" />' in script
     assert "mediaMarkup" in script
-    assert "</figure></div></div>" in script
-    assert "</figure></div></div>" in script
+    assert "</figure></div>" in script
     assert 'preview_kind' in script
     assert "expectedKind !== detectedKind" in script
     assert "video.src = selected.preview_url" in script
