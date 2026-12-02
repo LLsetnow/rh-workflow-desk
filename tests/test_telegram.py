@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from backend.telegram import (
     TelegramNotifier,
@@ -374,3 +377,248 @@ def test_send_message_serializes_inline_keyboard():
 
     assert calls[0][0] == "sendMessage"
     assert json.loads(calls[0][1]["reply_markup"])["inline_keyboard"][0][0]["callback_data"] == "rh_switch:wf_a"
+
+
+def _make_test_video(path: Path, *extra_args: str, input_spec: str = "testsrc2=s=720x1280:d=2") -> None:
+    ffmpeg = TelegramNotifier._find_binary("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is required for video metadata tests")
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            input_spec,
+            *extra_args,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+def _probe_image_size(tmp_path: Path, data: bytes) -> tuple[int, int]:
+    ffprobe = TelegramNotifier._find_binary("ffprobe")
+    assert ffprobe is not None
+    image_path = tmp_path / "probed_thumb.jpg"
+    image_path.write_bytes(data)
+    result = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            str(image_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    width_text, _, height_text = result.stdout.strip().partition("x")
+    return int(width_text), int(height_text)
+
+
+def test_send_video_includes_dimensions_duration_streaming_and_proportional_thumbnail(tmp_path: Path):
+    video = tmp_path / "portrait.mp4"
+    _make_test_video(video, input_spec="testsrc2=s=720x1280:d=2")
+    store = FakeStore({"telegram_bot_token": "token", "telegram_chat_id": "-1001", "telegram_enabled": True})
+    notifier = TelegramNotifier(store)
+    calls: list[tuple[str, dict[str, str], Path | None, dict[str, tuple[str, str, bytes]] | None]] = []
+
+    def fake_api_call(token, method, fields, file_field="", file_path=None, extra_files=None):
+        calls.append((method, dict(fields), file_path, extra_files))
+        return {"ok": True}
+
+    notifier._api_call = fake_api_call  # type: ignore[method-assign]
+    saved = [{"kind": "file", "path": str(video), "name": "portrait.mp4", "mime": "video/mp4"}]
+
+    assert notifier.notify_task("task-video", saved) == {"status": "sent", "sent": 1, "failed": 0}
+    assert len(calls) == 1
+    method, fields, file_path, extra_files = calls[0]
+    assert method == "sendVideo"
+    assert file_path == video.resolve()
+    assert fields["width"] == "720"
+    assert fields["height"] == "1280"
+    assert fields["duration"] == "2"
+    assert fields["supports_streaming"] == "true"
+    assert fields["thumbnail"] == "attach://video_thumbnail"
+    assert extra_files is not None and "video_thumbnail" in extra_files
+    thumb_name, thumb_mime, thumb_bytes = extra_files["video_thumbnail"]
+    assert thumb_name == "thumbnail.jpg"
+    assert thumb_mime == "image/jpeg"
+    assert thumb_bytes.startswith(b"\xff\xd8") and thumb_bytes.endswith(b"\xff\xd9")
+    assert len(thumb_bytes) <= TelegramNotifier.MAX_VIDEO_THUMBNAIL_BYTES
+    assert _probe_image_size(tmp_path, thumb_bytes) == (180, 320)
+
+
+def test_send_video_respects_rotation_and_non_square_sar(tmp_path: Path):
+    ffmpeg = TelegramNotifier._find_binary("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is required for video metadata tests")
+    raw_landscape = tmp_path / "raw_landscape.mp4"
+    _make_test_video(raw_landscape, input_spec="testsrc2=s=1280x720:d=1.4")
+    rotated = tmp_path / "rotated.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-display_rotation:v:0",
+            "90",
+            "-i",
+            str(raw_landscape),
+            "-c",
+            "copy",
+            str(rotated),
+        ],
+        check=True,
+    )
+    anamorphic = tmp_path / "anamorphic.mp4"
+    _make_test_video(anamorphic, "-vf", "setsar=32/27", input_spec="testsrc2=s=720x480:d=1.2")
+
+    rotated_fields, rotated_files = TelegramNotifier._video_upload_payload(rotated, {"mime": "video/mp4"})
+    assert rotated_fields["width"] == "720"
+    assert rotated_fields["height"] == "1280"
+    assert rotated_fields["duration"] == "1"
+    assert _probe_image_size(tmp_path, rotated_files["video_thumbnail"][2]) == (180, 320)
+
+    sar_fields, sar_files = TelegramNotifier._video_upload_payload(anamorphic, {"mime": "video/mp4"})
+    assert sar_fields["width"] == "853"
+    assert sar_fields["height"] == "480"
+    assert _probe_image_size(tmp_path, sar_files["video_thumbnail"][2]) == (320, 180)
+
+
+def test_probe_video_metadata_mp4_fallback_without_ffprobe(monkeypatch, tmp_path: Path):
+    ffmpeg = TelegramNotifier._find_binary("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg is required for video metadata tests")
+    portrait = tmp_path / "portrait_moov_end.mp4"
+    _make_test_video(portrait, input_spec="testsrc2=s=720x1280:d=2")
+    raw_landscape = tmp_path / "landscape.mp4"
+    _make_test_video(raw_landscape, input_spec="testsrc2=s=1280x720:d=2")
+    rotated = tmp_path / "rotated_fallback.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-display_rotation:v:0",
+            "90",
+            "-i",
+            str(raw_landscape),
+            "-c",
+            "copy",
+            str(rotated),
+        ],
+        check=True,
+    )
+
+    monkeypatch.setattr(TelegramNotifier, "_find_binary", staticmethod(lambda _name: None))
+
+    store = FakeStore({"telegram_bot_token": "token", "telegram_chat_id": "-1001", "telegram_enabled": True})
+    notifier = TelegramNotifier(store)
+    captured: list[dict[str, str]] = []
+    notifier._api_call = lambda token, method, fields, file_field="", file_path=None: (captured.append(dict(fields)) or {"ok": True})  # type: ignore[method-assign]
+
+    saved = [
+        {"kind": "file", "path": str(portrait), "name": portrait.name, "mime": "video/mp4"},
+        {"kind": "file", "path": str(rotated), "name": rotated.name, "mime": "video/mp4"},
+    ]
+    assert notifier.notify_task("task-fallback", saved) == {"status": "sent", "sent": 2, "failed": 0}
+    assert len(captured) == 2
+    for fields in captured:
+        assert fields["width"] == "720"
+        assert fields["height"] == "1280"
+        assert fields["duration"] == "2"
+        assert fields["supports_streaming"] == "true"
+        assert "thumbnail" not in fields
+
+
+def test_api_call_encodes_video_metadata_and_thumbnail_multipart(monkeypatch, tmp_path: Path):
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"FAKE-VIDEO-BYTES")
+    thumb_bytes = b"\xff\xd8FAKE-JPEG\xff\xd9"
+    sent_state: dict[str, object] = {}
+
+    class FakeResponse:
+        def read(self, _limit: int = -1) -> bytes:
+            return json.dumps({"ok": True, "result": {}}).encode("utf-8")
+
+    class FakeHTTPSConnection:
+        def __init__(self, host: str, timeout: int = 60) -> None:
+            sent_state["host"] = host
+            sent_state["timeout"] = timeout
+            self.headers: dict[str, str] = {}
+            self.body = bytearray()
+
+        def putrequest(self, verb: str, path: str) -> None:
+            sent_state["verb"] = verb
+            sent_state["path"] = path
+
+        def putheader(self, name: str, value: str) -> None:
+            self.headers[name] = value
+
+        def endheaders(self) -> None:
+            sent_state["headers"] = dict(self.headers)
+
+        def send(self, data: bytes) -> None:
+            self.body.extend(data)
+
+        def getresponse(self) -> FakeResponse:
+            sent_state["body"] = bytes(self.body)
+            return FakeResponse()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("backend.telegram.http.client.HTTPSConnection", FakeHTTPSConnection)
+
+    notifier = TelegramNotifier(FakeStore())
+    payload = notifier._api_call(
+        "bot-token",
+        "sendVideo",
+        {
+            "chat_id": "-1001",
+            "caption": "demo",
+            "width": "720",
+            "height": "1280",
+            "duration": "5",
+            "supports_streaming": "true",
+            "thumbnail": "attach://video_thumbnail",
+        },
+        "video",
+        video,
+        extra_files={"video_thumbnail": ("thumbnail.jpg", "image/jpeg", thumb_bytes)},
+    )
+
+    assert payload["ok"] is True
+    assert sent_state["timeout"] == 120
+    headers = sent_state["headers"]
+    body = sent_state["body"]
+    assert isinstance(headers, dict) and isinstance(body, bytes)
+    assert int(headers["Content-Length"]) == len(body)
+    assert b'name="width"\r\n\r\n720\r\n' in body
+    assert b'name="height"\r\n\r\n1280\r\n' in body
+    assert b'name="duration"\r\n\r\n5\r\n' in body
+    assert b'name="supports_streaming"\r\n\r\ntrue\r\n' in body
+    assert b'name="thumbnail"\r\n\r\nattach://video_thumbnail\r\n' in body
+    assert b'name="video_thumbnail"; filename="thumbnail.jpg"\r\nContent-Type: image/jpeg\r\n\r\n' + thumb_bytes + b"\r\n" in body
+    assert b'name="video"; filename="clip.mp4"' in body
+    assert b"FAKE-VIDEO-BYTES\r\n" in body

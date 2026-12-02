@@ -59,7 +59,7 @@ export RH_TELEGRAM_ENABLED="1"
 
 ## 发送类型与重试
 
-- 图片使用 `sendPhoto`，视频使用 `sendVideo`，音频使用 `sendAudio`。
+- 图片使用 `sendPhoto`，视频使用 `sendVideo`，音频使用 `sendAudio`。发送视频时会自动探测画面宽高（含旋转与像素宽高比）、时长并附带等比 JPEG 缩略图及 `supports_streaming`，避免大体积视频在 Telegram 中被显示为 1:1 比例。
 - 其它文件使用 `sendDocument`；文本产物使用 `sendMessage`。
 - 每个任务产物在每个 Chat ID 下都有独立投递记录；发送前会通过 SQLite 原子 claim，多个本地 Web 进程同时运行时也只有一个进程可以发送同一产物。
 - 只有能够确认请求尚未发出的网络错误才会自动重试，最多 3 次。

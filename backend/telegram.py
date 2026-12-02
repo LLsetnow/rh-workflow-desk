@@ -5,8 +5,12 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+import math
 import mimetypes
 import os
+import shutil
+import struct
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -38,6 +42,11 @@ class TelegramNotifier:
     DELIVERY_CLAIM_LEASE_MS = 10 * 60 * 1000
     CHUNK_SIZE = 1024 * 1024
     MAX_INBOUND_IMAGE_BYTES = 20 * 1024 * 1024
+    MAX_VIDEO_THUMBNAIL_BYTES = 200_000
+    MAX_VIDEO_THUMBNAIL_EDGE = 320
+    VIDEO_PROBE_TIMEOUT_SECONDS = 15
+    VIDEO_THUMBNAIL_TIMEOUT_SECONDS = 15
+    STREAMABLE_VIDEO_SUFFIXES = {".mp4", ".m4v", ".mov"}
     IMAGE_SUFFIXES = {".avif", ".bmp", ".gif", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 
     def __init__(self, store: Any) -> None:
@@ -204,7 +213,8 @@ class TelegramNotifier:
 
     @staticmethod
     def _media_method(output: dict[str, Any]) -> tuple[str, str]:
-        mime = str(output.get("mime") or mimetypes.guess_type(str(output.get("name") or ""))[0] or "").lower()
+        fallback_name = str(output.get("name") or output.get("path") or "")
+        mime = str(output.get("mime") or mimetypes.guess_type(fallback_name)[0] or "").lower()
         if mime.startswith("image/"):
             return "sendPhoto", "photo"
         if mime.startswith("video/"):
@@ -213,6 +223,300 @@ class TelegramNotifier:
             return "sendAudio", "audio"
         return "sendDocument", "document"
 
+    @staticmethod
+    def _find_binary(name: str) -> str | None:
+        executable = shutil.which(name)
+        if executable:
+            return executable
+        for candidate in (Path("/opt/homebrew/bin") / name, Path("/usr/local/bin") / name):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        return None
+
+    @staticmethod
+    def _parse_positive_int(value: Any) -> int | None:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed > 0 else None
+
+    @staticmethod
+    def _parse_positive_duration(value: Any) -> int | None:
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(seconds) or seconds <= 0:
+            return None
+        return max(1, int(round(seconds)))
+
+    @staticmethod
+    def _parse_sar(value: Any) -> tuple[int, int] | None:
+        raw = str(value or "").strip()
+        if not raw or ":" not in raw:
+            return None
+        num_text, _, den_text = raw.partition(":")
+        try:
+            num = int(num_text)
+            den = int(den_text)
+        except ValueError:
+            return None
+        if num <= 0 or den <= 0:
+            return None
+        return num, den
+
+    @staticmethod
+    def _parse_rotation(stream: dict[str, Any]) -> int | None:
+        side_data_list = stream.get("side_data_list")
+        if isinstance(side_data_list, list):
+            for entry in side_data_list:
+                if isinstance(entry, dict) and "rotation" in entry:
+                    try:
+                        return int(round(float(entry["rotation"])))
+                    except (TypeError, ValueError):
+                        pass
+        tags = stream.get("tags")
+        if isinstance(tags, dict) and "rotate" in tags:
+            try:
+                return int(round(float(tags["rotate"])))
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    @classmethod
+    def _probe_mp4_video_metadata(cls, path: Path) -> dict[str, int]:
+        """Fallback ISO-BMFF/MP4 metadata parser for width, height, and duration."""
+        try:
+            file_size = path.stat().st_size
+        except OSError:
+            return {}
+        if file_size < 16:
+            return {}
+
+        def iter_boxes(fh: Any, start: int, end: int) -> list[tuple[bytes, int, int]]:
+            boxes: list[tuple[bytes, int, int]] = []
+            offset = start
+            while offset + 8 <= end:
+                fh.seek(offset)
+                header = fh.read(8)
+                if len(header) < 8:
+                    break
+                size, box_type = struct.unpack(">I4s", header)
+                header_size = 8
+                if size == 1:
+                    if offset + 16 > end:
+                        break
+                    size = struct.unpack(">Q", fh.read(8))[0]
+                    header_size = 16
+                elif size == 0:
+                    size = end - offset
+                if size < header_size or offset + size > end:
+                    break
+                boxes.append((box_type, offset + header_size, offset + size))
+                offset += size
+            return boxes
+
+        metadata: dict[str, int] = {}
+        try:
+            with path.open("rb") as fh:
+                moov = next(
+                    ((content_start, content_end) for box_type, content_start, content_end in iter_boxes(fh, 0, file_size) if box_type == b"moov"),
+                    None,
+                )
+                if moov is None:
+                    return {}
+                for box_type, content_start, content_end in iter_boxes(fh, moov[0], moov[1]):
+                    if box_type == b"mvhd" and "duration" not in metadata:
+                        size = content_end - content_start
+                        if size >= 20:
+                            fh.seek(content_start)
+                            version = fh.read(1)[0]
+                            if version == 0 and size >= 20:
+                                fh.seek(content_start + 12)
+                                timescale, raw_duration = struct.unpack(">II", fh.read(8))
+                            elif version == 1 and size >= 32:
+                                fh.seek(content_start + 20)
+                                timescale, raw_duration = struct.unpack(">IQ", fh.read(12))
+                            else:
+                                timescale, raw_duration = 0, 0
+                            if timescale > 0 and raw_duration > 0:
+                                parsed_duration = cls._parse_positive_duration(raw_duration / timescale)
+                                if parsed_duration is not None:
+                                    metadata["duration"] = parsed_duration
+                    elif box_type == b"trak" and "width" not in metadata:
+                        for child_type, child_start, child_end in iter_boxes(fh, content_start, content_end):
+                            if child_type != b"tkhd":
+                                continue
+                            size = child_end - child_start
+                            if size < 84:
+                                continue
+                            fh.seek(child_start)
+                            version = fh.read(1)[0]
+                            if version == 0 and size >= 84:
+                                matrix_offset = child_start + 40
+                                dim_offset = child_start + 76
+                            elif version == 1 and size >= 96:
+                                matrix_offset = child_start + 52
+                                dim_offset = child_start + 88
+                            else:
+                                continue
+                            fh.seek(matrix_offset)
+                            matrix = struct.unpack(">9i", fh.read(36))
+                            fh.seek(dim_offset)
+                            raw_width, raw_height = struct.unpack(">II", fh.read(8))
+                            width = int(round(raw_width / 65536.0))
+                            height = int(round(raw_height / 65536.0))
+                            if width > 0 and height > 0:
+                                a, b, _u, c, d = matrix[:5]
+                                if a == 0 and d == 0 and (b != 0 or c != 0):
+                                    width, height = height, width
+                                metadata["width"] = width
+                                metadata["height"] = height
+                                break
+        except (OSError, struct.error):
+            return {}
+        return metadata
+
+    @classmethod
+    def _probe_video_metadata(cls, path: Path) -> dict[str, int]:
+        """Probe display width, height, and duration so large Telegram uploads keep aspect ratio."""
+        if not path.is_file():
+            return {}
+        ffprobe = cls._find_binary("ffprobe")
+        if ffprobe:
+            try:
+                result = subprocess.run(
+                    [
+                        ffprobe,
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=width,height,sample_aspect_ratio,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+                        "-of",
+                        "json",
+                        str(path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=cls.VIDEO_PROBE_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.SubprocessError):
+                result = None
+            if result is not None and result.returncode == 0 and result.stdout.strip():
+                try:
+                    payload = json.loads(result.stdout)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    metadata: dict[str, int] = {}
+                    streams = payload.get("streams")
+                    stream = streams[0] if isinstance(streams, list) and streams and isinstance(streams[0], dict) else {}
+                    width = cls._parse_positive_int(stream.get("width"))
+                    height = cls._parse_positive_int(stream.get("height"))
+                    if width and height:
+                        sar = cls._parse_sar(stream.get("sample_aspect_ratio"))
+                        if sar and sar[0] != sar[1]:
+                            width = max(1, int(round(width * sar[0] / sar[1])))
+                        rotation = cls._parse_rotation(stream)
+                        if rotation is not None and abs(rotation) % 180 == 90:
+                            width, height = height, width
+                        metadata["width"] = width
+                        metadata["height"] = height
+                    fmt = payload.get("format") if isinstance(payload.get("format"), dict) else {}
+                    duration = cls._parse_positive_duration(stream.get("duration")) or cls._parse_positive_duration(fmt.get("duration"))
+                    if duration is not None:
+                        metadata["duration"] = duration
+                    if "width" in metadata and "height" in metadata:
+                        return metadata
+                    if metadata:
+                        return {**cls._probe_mp4_video_metadata(path), **metadata}
+        return cls._probe_mp4_video_metadata(path)
+
+    @classmethod
+    def _generate_video_thumbnail(cls, path: Path) -> bytes | None:
+        """Create a <=320px, <=200KB JPEG thumbnail preserving the video's display aspect ratio."""
+        if not path.is_file():
+            return None
+        ffmpeg = cls._find_binary("ffmpeg")
+        if not ffmpeg:
+            return None
+        edge = cls.MAX_VIDEO_THUMBNAIL_EDGE
+        vf = (
+            "scale=w=max(1\\,round(iw*sar)):h=ih,"
+            "setsar=1,"
+            f"scale=w=min({edge}\\,iw):h=min({edge}\\,ih):force_original_aspect_ratio=decrease,"
+            "format=yuvj420p"
+        )
+        for quality in ("5", "10", "18"):
+            try:
+                result = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(path),
+                        "-map",
+                        "0:v:0",
+                        "-an",
+                        "-sn",
+                        "-dn",
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        vf,
+                        "-q:v",
+                        quality,
+                        "-f",
+                        "image2pipe",
+                        "-vcodec",
+                        "mjpeg",
+                        "pipe:1",
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=cls.VIDEO_THUMBNAIL_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if result.returncode != 0:
+                return None
+            data = result.stdout
+            if not data or not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+                return None
+            if len(data) <= cls.MAX_VIDEO_THUMBNAIL_BYTES:
+                return data
+        return None
+
+    @classmethod
+    def _video_upload_payload(
+        cls,
+        path: Path,
+        output: dict[str, Any],
+    ) -> tuple[dict[str, str], dict[str, tuple[str, str, bytes]]]:
+        """Build sendVideo metadata fields and optional JPEG thumbnail attachment."""
+        fields: dict[str, str] = {}
+        extra_files: dict[str, tuple[str, str, bytes]] = {}
+        metadata = cls._probe_video_metadata(path)
+        if "width" in metadata and "height" in metadata:
+            fields["width"] = str(metadata["width"])
+            fields["height"] = str(metadata["height"])
+        if "duration" in metadata:
+            fields["duration"] = str(metadata["duration"])
+        mime = str(output.get("mime") or mimetypes.guess_type(path.name)[0] or "").lower()
+        if path.suffix.lower() in cls.STREAMABLE_VIDEO_SUFFIXES or mime in {"video/mp4", "video/quicktime"}:
+            fields["supports_streaming"] = "true"
+        thumbnail = cls._generate_video_thumbnail(path)
+        if thumbnail:
+            fields["thumbnail"] = "attach://video_thumbnail"
+            extra_files["video_thumbnail"] = ("thumbnail.jpg", "image/jpeg", thumbnail)
+        return fields, extra_files
+
     def _api_call(
         self,
         token: str,
@@ -220,6 +524,7 @@ class TelegramNotifier:
         fields: dict[str, str],
         file_field: str = "",
         file_path: Path | None = None,
+        extra_files: dict[str, tuple[str, str, bytes]] | None = None,
     ) -> dict[str, Any]:
         boundary = f"----RHWorkflowDesk{uuid4().hex}"
         boundary_bytes = boundary.encode("ascii")
@@ -234,6 +539,20 @@ class TelegramNotifier:
                 + b"\r\n"
             )
             field_parts.append(part)
+            content_length += len(part)
+
+        extra_file_parts: list[bytes] = []
+        for part_name, (filename, content_type, data) in (extra_files or {}).items():
+            part = (
+                b"--" + boundary_bytes + b"\r\n"
+                + f'Content-Disposition: form-data; name="{part_name}"; filename="{filename}"'.encode("utf-8", "replace")
+                + b"\r\n"
+                + f"Content-Type: {content_type or 'application/octet-stream'}".encode("ascii")
+                + b"\r\n\r\n"
+                + data
+                + b"\r\n"
+            )
+            extra_file_parts.append(part)
             content_length += len(part)
 
         file_header = b""
@@ -257,7 +576,8 @@ class TelegramNotifier:
         connection: http.client.HTTPSConnection | None = None
         request_started = False
         try:
-            connection = http.client.HTTPSConnection("api.telegram.org", timeout=60)
+            timeout = 120 if file_path is not None else 60
+            connection = http.client.HTTPSConnection("api.telegram.org", timeout=timeout)
             connection.putrequest("POST", f"/bot{quote(token, safe=':_-')}/{method}")
             connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
             connection.putheader("Content-Length", str(content_length))
@@ -267,6 +587,8 @@ class TelegramNotifier:
             request_started = True
             connection.endheaders()
             for part in field_parts:
+                connection.send(part)
+            for part in extra_file_parts:
                 connection.send(part)
             if file_path is not None:
                 connection.send(file_header)
@@ -532,7 +854,16 @@ class TelegramNotifier:
             raise TelegramDeliveryError(f"待发送的成片不存在：{path.name or '未知文件'}")
         method, file_field = self._media_method(output)
         fields = {"chat_id": chat_id, "caption": self._caption(task, output)}
-        self._with_retries(lambda: self._api_call(token, method, fields, file_field, path))
+        extra_files: dict[str, tuple[str, str, bytes]] = {}
+        if method == "sendVideo":
+            video_fields, extra_files = self._video_upload_payload(path, output)
+            fields.update(video_fields)
+        if extra_files:
+            self._with_retries(
+                lambda: self._api_call(token, method, fields, file_field, path, extra_files=extra_files)
+            )
+        else:
+            self._with_retries(lambda: self._api_call(token, method, fields, file_field, path))
 
     def notify_task(
         self,
