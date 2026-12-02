@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import mimetypes
@@ -1795,6 +1796,10 @@ class LocalStore:
         self._usage_backfill_stop = threading.Event()
         self._usage_backfill_thread: threading.Thread | None = None
         self._usage_backfill_task_ids: list[str] = []
+        self._outputs_reconcile_task_ids: list[str] = []
+        self._keys_file_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
+        self._accounts_file_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
+        self._workflow_analysis_cache: dict[tuple[str, int, int, int], tuple[dict[str, Any], dict[str, Any], int, str]] = {}
         self._db = sqlite3.connect(DB_PATH, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -1845,7 +1850,33 @@ class LocalStore:
               stage_logs_json TEXT NOT NULL DEFAULT '[]',
               cost_type TEXT,
               cost TEXT,
-              duration TEXT
+              duration TEXT,
+              outputs_synced INTEGER NOT NULL DEFAULT 0,
+              workflow_available INTEGER NOT NULL DEFAULT -1,
+              output_file_count INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_outputs (
+              task_id TEXT NOT NULL,
+              output_index INTEGER NOT NULL,
+              file_index INTEGER,
+              kind TEXT NOT NULL DEFAULT 'file',
+              display_type TEXT NOT NULL DEFAULT 'other',
+              name TEXT NOT NULL DEFAULT '',
+              path TEXT NOT NULL DEFAULT '',
+              mime TEXT NOT NULL DEFAULT '',
+              file_type TEXT NOT NULL DEFAULT '',
+              node_id TEXT NOT NULL DEFAULT '',
+              text_content TEXT NOT NULL DEFAULT '',
+              rating INTEGER NOT NULL DEFAULT 0,
+              tags_json TEXT NOT NULL DEFAULT '[]',
+              size INTEGER NOT NULL DEFAULT 0,
+              modified_at INTEGER NOT NULL DEFAULT 0,
+              available INTEGER NOT NULL DEFAULT 1,
+              PRIMARY KEY (task_id, output_index)
             )
             """
         )
@@ -1921,6 +1952,7 @@ class LocalStore:
             """
         )
         self._migrate_schema()
+        self._create_indexes()
         self._db.commit()
         self._interrupt_incomplete()
         self._backfill_task_projects()
@@ -1932,7 +1964,21 @@ class LocalStore:
         self._migrate_legacy_workflow_files()
         self._migrate_workflow_input_configs()
         self._backfill_registered_workflow_source_paths()
+        self._backfill_task_outputs()
         self._backfill_usage_records()
+
+    def _create_indexes(self) -> None:
+        """Ensure secondary indexes exist for task, output, and usage queries."""
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created_at ON tasks(created_at DESC)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_updated_at ON tasks(updated_at DESC)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_created_at ON tasks(status, created_at ASC)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_key_status ON tasks(key_id, status)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_task_outputs_available_sort ON task_outputs(available, modified_at DESC, task_id)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_task_outputs_rating ON task_outputs(rating)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_task_outputs_kind_available ON task_outputs(kind, available)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_task_outputs_file_lookup ON task_outputs(task_id, kind, file_index)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_usage_records_created_at ON usage_records(created_at DESC)")
 
     def _migrate_schema(self) -> None:
         """Add fields introduced by newer web builds to an existing local database."""
@@ -1997,6 +2043,12 @@ class LocalStore:
             self._db.execute("ALTER TABLE tasks ADD COLUMN project_path TEXT NOT NULL DEFAULT ''")
         if "project_inference_disabled" not in columns:
             self._db.execute("ALTER TABLE tasks ADD COLUMN project_inference_disabled INTEGER NOT NULL DEFAULT 0")
+        if "outputs_synced" not in columns:
+            self._db.execute("ALTER TABLE tasks ADD COLUMN outputs_synced INTEGER NOT NULL DEFAULT 0")
+        if "workflow_available" not in columns:
+            self._db.execute("ALTER TABLE tasks ADD COLUMN workflow_available INTEGER NOT NULL DEFAULT -1")
+        if "output_file_count" not in columns:
+            self._db.execute("ALTER TABLE tasks ADD COLUMN output_file_count INTEGER NOT NULL DEFAULT 0")
         remote_queue_columns = {
             str(row[1]) for row in self._db.execute("PRAGMA table_info(remote_queue_cooldowns)").fetchall()
         }
@@ -2091,13 +2143,23 @@ class LocalStore:
             self._db.commit()
 
     def _read_json_file(self) -> dict[str, Any]:
-        if not KEYS_PATH.exists():
-            return {}
+        path = KEYS_PATH
         try:
-            data = json.loads(KEYS_PATH.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            stat = path.stat()
+        except OSError:
+            self._keys_file_cache = None
+            return {}
+        cache_key = (str(path), int(stat.st_ino), int(stat.st_mtime_ns), int(stat.st_size))
+        cached = self._keys_file_cache
+        if cached is not None and cached[0] == cache_key:
+            return copy.deepcopy(cached[1])
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            parsed = data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
+        self._keys_file_cache = (cache_key, parsed)
+        return copy.deepcopy(parsed)
 
     def _write_json_file(self, data: dict[str, Any]) -> None:
         KEYS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -2105,6 +2167,12 @@ class LocalStore:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.chmod(temporary, 0o600)
         temporary.replace(KEYS_PATH)
+        try:
+            stat = KEYS_PATH.stat()
+            cache_key = (str(KEYS_PATH), int(stat.st_ino), int(stat.st_mtime_ns), int(stat.st_size))
+            self._keys_file_cache = (cache_key, copy.deepcopy(data))
+        except OSError:
+            self._keys_file_cache = None
 
     def keys(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -2228,13 +2296,23 @@ class LocalStore:
         return account
 
     def _read_accounts_file(self) -> dict[str, Any]:
-        if not ACCOUNTS_PATH.exists():
-            return {"accounts": []}
+        path = ACCOUNTS_PATH
         try:
-            data = json.loads(ACCOUNTS_PATH.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {"accounts": []}
+            stat = path.stat()
+        except OSError:
+            self._accounts_file_cache = None
+            return {"accounts": []}
+        cache_key = (str(path), int(stat.st_ino), int(stat.st_mtime_ns), int(stat.st_size))
+        cached = self._accounts_file_cache
+        if cached is not None and cached[0] == cache_key:
+            return copy.deepcopy(cached[1])
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            parsed = data if isinstance(data, dict) else {"accounts": []}
         except (OSError, ValueError):
             return {"accounts": []}
+        self._accounts_file_cache = (cache_key, parsed)
+        return copy.deepcopy(parsed)
 
     def _write_accounts_file(self, data: dict[str, Any]) -> None:
         ACCOUNTS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -2242,6 +2320,12 @@ class LocalStore:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.chmod(temporary, 0o600)
         temporary.replace(ACCOUNTS_PATH)
+        try:
+            stat = ACCOUNTS_PATH.stat()
+            cache_key = (str(ACCOUNTS_PATH), int(stat.st_ino), int(stat.st_mtime_ns), int(stat.st_size))
+            self._accounts_file_cache = (cache_key, copy.deepcopy(data))
+        except OSError:
+            self._accounts_file_cache = None
 
     def accounts(self) -> list[dict[str, Any]]:
         """Read managed accounts; the file intentionally contains no passwords or tokens."""
@@ -3796,6 +3880,70 @@ class LocalStore:
             raise RhCliError("WORKFLOW_NOT_FOUND", f"找不到工作流：{workflow_id}")
         return path.resolve()
 
+    def _inspect_workflow_file_cached(
+        self, path: Path
+    ) -> tuple[os.stat_result | None, dict[str, Any], dict[str, Any], int, str]:
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            return None, {}, {}, 0, str(exc)
+        cache_key = (str(path), int(stat.st_ino), int(stat.st_mtime_ns), int(stat.st_size))
+        cached = self._workflow_analysis_cache.get(cache_key)
+        if cached is not None:
+            metadata, analysis, node_count, analysis_error = cached
+            return stat, metadata, analysis, node_count, analysis_error
+        try:
+            workflow = json.loads(path.read_text(encoding="utf-8"))
+            analysis = inspect_workflow(workflow)
+            analysis_error = ""
+        except (OSError, ValueError, RhCliError) as exc:
+            workflow = {}
+            analysis = {}
+            analysis_error = str(exc)
+        metadata = workflow.get(WORKFLOW_META_KEY) if isinstance(workflow, dict) else {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+        node_count = len(workflow_nodes(workflow)) if isinstance(workflow, dict) else 0
+        if len(self._workflow_analysis_cache) >= 512:
+            self._workflow_analysis_cache.clear()
+        self._workflow_analysis_cache[cache_key] = (metadata, analysis, node_count, analysis_error)
+        return stat, metadata, analysis, node_count, analysis_error
+
+    def registered_workflow_summaries(self) -> list[dict[str, Any]]:
+        """Return lightweight workflow-library metadata without parsing workflow JSON files."""
+        registry_records = self._read_workflow_registry()
+        accounts = {str(item.get("id")): item for item in self.accounts()}
+        result: list[dict[str, Any]] = []
+        for registered in registry_records:
+            if str(registered.get("source") or "") != "library":
+                continue
+            local_id = str(registered.get("id") or "").strip()
+            if not local_id:
+                continue
+            path = self._registry_workflow_file_path(local_id, registered)
+            if not path.is_file():
+                path = self._migrate_legacy_workflow_file(local_id, registered)
+                if not path.is_file():
+                    continue
+            account_id = str(registered.get("account_id") or "").strip()
+            account = accounts.get(account_id)
+            name = str(registered.get("name") or "").strip()
+            if not name:
+                name = path.name if path.name != f"{local_id}.json" else "workflow.json"
+            site = account.get("site") if account else str(registered.get("site") or "").strip()
+            remote_id = str(registered.get("remote_workflow_id") or "").strip()
+            result.append(
+                {
+                    "id": local_id,
+                    "name": name,
+                    "account_id": account_id,
+                    "account_name": str(account.get("name") or "") if account else "",
+                    "site": site,
+                    "remote_workflow_id": remote_id,
+                    "workflow_path": str(path.resolve()),
+                }
+            )
+        return result
+
     def workflows(self) -> list[dict[str, Any]]:
         """Return local workflow library records without exposing workflow JSON."""
         registry_records = self._read_workflow_registry()
@@ -3822,18 +3970,7 @@ class LocalStore:
             path = self._migrate_legacy_workflow_file(local_id, registered)
             if not path.is_file():
                 continue
-            try:
-                stat = path.stat()
-                workflow = json.loads(path.read_text(encoding="utf-8"))
-                analysis = inspect_workflow(workflow)
-                analysis_error = ""
-            except (OSError, ValueError, RhCliError) as exc:
-                stat = None
-                workflow = {}
-                analysis = {}
-                analysis_error = str(exc)
-            metadata = workflow.get(WORKFLOW_META_KEY) if isinstance(workflow, dict) else {}
-            metadata = metadata if isinstance(metadata, dict) else {}
+            stat, metadata, analysis, node_count, analysis_error = self._inspect_workflow_file_cached(path)
             account_id = str(registered.get("account_id") or metadata.get("accountId") or metadata.get("account_id") or "").strip()
             account = accounts.get(account_id)
             name = str(registered.get("name") or "").strip()
@@ -3872,7 +4009,7 @@ class LocalStore:
                     "prompt_count": int(analysis.get("prompt_count") or 0),
                     "resolution_count": int(analysis.get("resolution_count") or 0),
                     "random_noise_count": int(analysis.get("random_noise_count") or 0),
-                    "node_count": len(workflow_nodes(workflow)) if isinstance(workflow, dict) else 0,
+                    "node_count": node_count,
                     "analysis_error": analysis_error,
                 }
             )
@@ -4374,6 +4511,14 @@ class LocalStore:
             return False
         return sorted(recorded_signatures) == sorted(existing_signatures)
 
+    def _mark_task_workflow_available(self, task_id: Any) -> None:
+        clean_id = str(task_id or "").strip()
+        if not clean_id:
+            return
+        with self._lock:
+            self._db.execute("UPDATE tasks SET workflow_available=1 WHERE id=? AND workflow_available != 1", (clean_id,))
+            self._db.commit()
+
     def save_task_workflow_snapshot(self, task: dict[str, Any], workflow: dict[str, Any]) -> Path:
         snapshot_path = self.task_snapshot_path(task)
         if not snapshot_path.parent.name or not snapshot_path.parent.parent:
@@ -4382,6 +4527,7 @@ class LocalStore:
         temporary = snapshot_path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(workflow, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         temporary.replace(snapshot_path)
+        self._mark_task_workflow_available(task.get("id"))
         return snapshot_path
 
     def task_prompt_group_snapshot_path(self, task: dict[str, Any]) -> Path:
@@ -4775,6 +4921,7 @@ class LocalStore:
         finally:
             if temporary.exists():
                 temporary.unlink()
+        self._mark_task_workflow_available(task.get("id"))
         return manifest_path
 
     def rename_project_folder(self, project_id: str, name: str) -> dict[str, Any]:
@@ -4887,6 +5034,7 @@ class LocalStore:
         finally:
             if temporary.exists():
                 temporary.unlink()
+        self._mark_task_workflow_available(task.get("id"))
         return manifest_path
 
     def load_task_replay(self, task_id: str) -> dict[str, Any]:
@@ -5074,13 +5222,16 @@ class LocalStore:
             "cost_type": None,
             "cost": None,
             "duration": None,
+            "outputs_synced": 1,
+            "workflow_available": 1 if self._task_workflow_available(task) else 0,
+            "output_file_count": 0,
         }
         with self._lock:
             self._db.execute(
                 "INSERT INTO tasks (id,created_at,updated_at,status,progress,workflow_path,workflow_name,project_id,project_name,project_path,project_inference_disabled,key_id,account_id,instance_type,output_prefix,dispatch_key_name,dispatch_key_site,dispatch_key_api_type,submission_source,task_type,remote_task_id,comfyui_url,remote_workflow_id,registered_workflow_id,local_workflow_id,"
-                "input_json,prompt_json,custom_json,input_config_json,bypass_json,random_noise_json,resolution_json,workflow_snapshot_path,prompt_group_snapshot_path,manifest_path,output_dir,outputs_json,error,error_detail,stage_logs_json,cost_type,cost,duration) "
+                "input_json,prompt_json,custom_json,input_config_json,bypass_json,random_noise_json,resolution_json,workflow_snapshot_path,prompt_group_snapshot_path,manifest_path,output_dir,outputs_json,error,error_detail,stage_logs_json,cost_type,cost,duration,outputs_synced,workflow_available,output_file_count) "
                 "VALUES (:id,:created_at,:updated_at,:status,:progress,:workflow_path,:workflow_name,:project_id,:project_name,:project_path,:project_inference_disabled,:key_id,:account_id,:instance_type,:output_prefix,:dispatch_key_name,:dispatch_key_site,:dispatch_key_api_type,:submission_source,:task_type,:remote_task_id,:comfyui_url,:remote_workflow_id,:registered_workflow_id,:local_workflow_id,"
-                ":input_json,:prompt_json,:custom_json,:input_config_json,:bypass_json,:random_noise_json,:resolution_json,:workflow_snapshot_path,:prompt_group_snapshot_path,:manifest_path,:output_dir,:outputs_json,:error,:error_detail,:stage_logs_json,:cost_type,:cost,:duration)",
+                ":input_json,:prompt_json,:custom_json,:input_config_json,:bypass_json,:random_noise_json,:resolution_json,:workflow_snapshot_path,:prompt_group_snapshot_path,:manifest_path,:output_dir,:outputs_json,:error,:error_detail,:stage_logs_json,:cost_type,:cost,:duration,:outputs_synced,:workflow_available,:output_file_count)",
                 fields,
             )
             self._sync_usage_record_locked(task["id"])
@@ -5096,12 +5247,209 @@ class LocalStore:
         changes = {key: value for key, value in changes.items() if key in allowed}
         if not changes:
             return
+        sync_outputs = bool(
+            {"outputs_json", "output_dir", "workflow_snapshot_path", "manifest_path"} & changes.keys()
+        )
         changes["updated_at"] = now_ms()
         assignments = ", ".join(f"{key}=:{key}" for key in changes)
         changes["task_id"] = task_id
         with self._lock:
             self._db.execute(f"UPDATE tasks SET {assignments} WHERE id=:task_id", changes)
+            if sync_outputs:
+                self._sync_task_outputs_locked(task_id, check_workflow=True)
             self._sync_usage_record_locked(task_id)
+            self._db.commit()
+
+    @classmethod
+    def _task_workflow_available(cls, task: dict[str, Any] | sqlite3.Row) -> bool:
+        task_dict = dict(task) if isinstance(task, sqlite3.Row) else task
+        raw_workflow_path = str(task_dict.get("workflow_path") or "").strip()
+        task_workflow_path = Path(raw_workflow_path).expanduser() if raw_workflow_path else None
+        task_snapshot_path = cls.task_snapshot_path(task_dict)
+        task_manifest_path = cls.task_manifest_path(task_dict)
+        return bool(
+            task_snapshot_path.is_file()
+            or (task_workflow_path is not None and task_workflow_path.is_file())
+            or task_manifest_path.is_file()
+        )
+
+    def _sync_task_outputs_locked(self, task_id: str, *, check_workflow: bool = True) -> None:
+        row = self._db.execute(
+            "SELECT id, output_dir, workflow_path, workflow_snapshot_path, manifest_path, "
+            "outputs_json, workflow_available FROM tasks WHERE id=?",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            self._db.execute("DELETE FROM task_outputs WHERE task_id=?", (task_id,))
+            return
+        try:
+            outputs = json.loads(row["outputs_json"] or "[]")
+        except (TypeError, ValueError):
+            outputs = []
+        if not isinstance(outputs, list):
+            outputs = []
+
+        task_output_root = Path(str(row["output_dir"] or "")).expanduser().resolve()
+        rows_to_insert: list[tuple[Any, ...]] = []
+        file_index = 0
+        file_count = 0
+        for output_index, output in enumerate(outputs):
+            if not isinstance(output, dict):
+                continue
+            try:
+                rating = int(output.get("rating") or 0)
+            except (TypeError, ValueError):
+                rating = 0
+            if rating not in range(1, 6):
+                rating = 0
+            tags = _output_tags(output)
+            tags_json = json.dumps(tags, ensure_ascii=False)
+            kind = str(output.get("kind") or "file")
+            node_id = str(output.get("node_id") or "")
+            if kind == "text":
+                text = str(output.get("text") or "")
+                available = 1 if text.strip() else 0
+                name = str(output.get("name") or f"文本输出 · {node_id or 'output'}")
+                rows_to_insert.append(
+                    (
+                        task_id,
+                        output_index,
+                        None,
+                        "text",
+                        "text",
+                        name,
+                        "",
+                        "",
+                        "",
+                        node_id,
+                        text,
+                        rating,
+                        tags_json,
+                        0,
+                        0,
+                        available,
+                    )
+                )
+                continue
+            if kind != "file":
+                continue
+            current_index = file_index
+            file_index += 1
+            file_count += 1
+            raw_path = str(output.get("path") or "").strip()
+            resolved_str = raw_path
+            available = 0
+            size = 0
+            modified_at = 0
+            mime = str(output.get("mime") or "")
+            display_type = "other"
+            name = str(output.get("name") or "")
+            file_type = str(output.get("file_type") or "")
+            if raw_path:
+                try:
+                    file_path = Path(raw_path).expanduser().resolve()
+                    resolved_str = str(file_path)
+                    stat = file_path.stat()
+                except OSError:
+                    file_path = None
+                    stat = None
+                if file_path is not None and stat is not None and file_path.is_file() and task_output_root in file_path.parents:
+                    available = 1
+                    size = int(stat.st_size)
+                    modified_at = int(stat.st_mtime * 1000)
+                    mime = str(output.get("mime") or mimetypes.guess_type(str(file_path))[0] or "application/octet-stream")
+                    if mime.startswith("image/"):
+                        display_type = "image"
+                    elif mime.startswith("video/"):
+                        display_type = "video"
+                    elif mime.startswith("audio/"):
+                        display_type = "audio"
+                    elif is_text_output_file(file_path, mime):
+                        display_type = "text"
+                    else:
+                        display_type = "other"
+                    name = str(output.get("name") or file_path.name)
+                    file_type = str(output.get("file_type") or file_path.suffix.lstrip(".") or "file")
+            rows_to_insert.append(
+                (
+                    task_id,
+                    output_index,
+                    current_index,
+                    "file",
+                    display_type,
+                    name,
+                    resolved_str,
+                    mime,
+                    file_type,
+                    node_id,
+                    "",
+                    rating,
+                    tags_json,
+                    size,
+                    modified_at,
+                    available,
+                )
+            )
+
+        self._db.execute("DELETE FROM task_outputs WHERE task_id=?", (task_id,))
+        if rows_to_insert:
+            self._db.executemany(
+                """
+                INSERT INTO task_outputs (
+                  task_id, output_index, file_index, kind, display_type, name, path,
+                  mime, file_type, node_id, text_content, rating, tags_json,
+                  size, modified_at, available
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+        if check_workflow or int(row["workflow_available"]) < 0:
+            workflow_available = 1 if self._task_workflow_available(row) else 0
+            self._db.execute(
+                "UPDATE tasks SET outputs_synced=1, output_file_count=?, workflow_available=? WHERE id=?",
+                (file_count, workflow_available, task_id),
+            )
+        else:
+            self._db.execute(
+                "UPDATE tasks SET outputs_synced=1, output_file_count=? WHERE id=?",
+                (file_count, task_id),
+            )
+
+    def _backfill_task_outputs(self) -> None:
+        """Populate normalized task_outputs rows for unsynced tasks and schedule disk reconcile."""
+        with self._lock:
+            unsynced_ids = [
+                str(row[0])
+                for row in self._db.execute(
+                    "SELECT id FROM tasks WHERE outputs_synced = 0 OR workflow_available < 0"
+                ).fetchall()
+            ]
+            for task_id in unsynced_ids:
+                self._sync_task_outputs_locked(task_id, check_workflow=True)
+            if unsynced_ids:
+                self._db.commit()
+            already_synced_with_outputs = [
+                str(row[0])
+                for row in self._db.execute(
+                    "SELECT id FROM tasks WHERE outputs_synced = 1 AND outputs_json != '[]'"
+                ).fetchall()
+            ]
+            unsynced_set = set(unsynced_ids)
+            self._outputs_reconcile_task_ids = [
+                task_id for task_id in already_synced_with_outputs if task_id not in unsynced_set
+            ]
+
+    def refresh_outputs_index(self) -> None:
+        """Re-verify on-disk availability, size, and mtime for all tasks with outputs."""
+        with self._lock:
+            task_ids = [
+                str(row[0])
+                for row in self._db.execute(
+                    "SELECT id FROM tasks WHERE outputs_synced = 0 OR outputs_json != '[]' OR workflow_available < 0"
+                ).fetchall()
+            ]
+            for task_id in task_ids:
+                self._sync_task_outputs_locked(task_id, check_workflow=True)
             self._db.commit()
 
     def set_task_project(self, task_id: str, project: dict[str, Any] | None) -> dict[str, Any]:
@@ -5210,23 +5558,38 @@ class LocalStore:
             self._usage_backfill_task_ids = task_ids
 
     def start_usage_backfill(self) -> None:
-        """Finish expensive video-duration backfill after startup is ready."""
+        """Finish expensive video-duration backfill and output disk reconcile after startup."""
         with self._lock:
             if self._usage_backfill_thread and self._usage_backfill_thread.is_alive():
                 return
             task_ids = list(self._usage_backfill_task_ids)
-            if not task_ids:
+            reconcile_ids = list(self._outputs_reconcile_task_ids)
+            if not task_ids and not reconcile_ids:
                 return
             self._usage_backfill_stop.clear()
             self._usage_backfill_thread = threading.Thread(
                 target=self._finish_usage_backfill,
-                args=(task_ids,),
+                args=(task_ids, reconcile_ids),
                 daemon=True,
                 name="rh-usage-backfill",
             )
             self._usage_backfill_thread.start()
 
-    def _finish_usage_backfill(self, task_ids: list[str]) -> None:
+    def _finish_usage_backfill(
+        self, task_ids: list[str], reconcile_ids: list[str] | None = None
+    ) -> None:
+        processed = 0
+        for task_id in reconcile_ids or []:
+            if self._usage_backfill_stop.is_set():
+                return
+            with self._lock:
+                self._sync_task_outputs_locked(task_id, check_workflow=True)
+                processed += 1
+                if processed % 32 == 0:
+                    self._db.commit()
+        if reconcile_ids:
+            with self._lock:
+                self._db.commit()
         processed = 0
         for task_id in task_ids:
             if self._usage_backfill_stop.is_set():
@@ -5275,6 +5638,10 @@ class LocalStore:
                 "UPDATE tasks SET outputs_json=?, updated_at=? WHERE id=?",
                 (json.dumps(outputs, ensure_ascii=False), now_ms(), task_id),
             )
+            self._db.execute(
+                "UPDATE task_outputs SET rating=? WHERE task_id=? AND output_index=?",
+                (score, task_id, index),
+            )
             self._db.commit()
             return dict(output)
 
@@ -5308,6 +5675,10 @@ class LocalStore:
             self._db.execute(
                 "UPDATE tasks SET outputs_json=?, updated_at=? WHERE id=?",
                 (json.dumps(outputs, ensure_ascii=False), now_ms(), task_id),
+            )
+            self._db.execute(
+                "UPDATE task_outputs SET tags_json=? WHERE task_id=? AND output_index=?",
+                (json.dumps(clean_tags, ensure_ascii=False), task_id, index),
             )
             self._db.commit()
             return dict(output)
@@ -5377,6 +5748,12 @@ class LocalStore:
                     "UPDATE tasks SET outputs_json=?, updated_at=? WHERE id=?",
                     (json.dumps(outputs, ensure_ascii=False), now_ms(), task_id),
                 )
+                stat = source_path.stat()
+                self._db.execute(
+                    "UPDATE task_outputs SET path=?, name=?, size=?, modified_at=?, available=1 "
+                    "WHERE task_id=? AND output_index=?",
+                    (str(source_path), new_name, int(stat.st_size), int(stat.st_mtime * 1000), task_id, index),
+                )
                 self._db.commit()
                 return dict(output)
             if os.path.lexists(destination):
@@ -5391,6 +5768,12 @@ class LocalStore:
                 self._db.execute(
                     "UPDATE tasks SET outputs_json=?, updated_at=? WHERE id=?",
                     (json.dumps(outputs, ensure_ascii=False), now_ms(), task_id),
+                )
+                stat = destination.stat()
+                self._db.execute(
+                    "UPDATE task_outputs SET path=?, name=?, size=?, modified_at=?, available=1 "
+                    "WHERE task_id=? AND output_index=?",
+                    (str(destination), new_name, int(stat.st_size), int(stat.st_mtime * 1000), task_id, index),
                 )
                 self._db.commit()
             except (OSError, sqlite3.Error) as exc:
@@ -5550,11 +5933,15 @@ class LocalStore:
         updates: list[tuple[str, int, str]] = []
         deleted_count = 0
         with self._lock:
-            query = "SELECT id, output_dir, outputs_json FROM tasks"
-            parameters: tuple[str, ...] = ()
+            query = (
+                "SELECT DISTINCT t.id, t.output_dir, t.outputs_json "
+                "FROM tasks t JOIN task_outputs o ON o.task_id = t.id "
+                "WHERE o.rating=?"
+            )
+            parameters: list[Any] = [score]
             if project_id:
-                query += " WHERE project_id=?"
-                parameters = ("" if project_id == "__unclassified__" else project_id,)
+                query += " AND t.project_id=?"
+                parameters.append("" if project_id == "__unclassified__" else project_id)
             rows = self._db.execute(query, parameters).fetchall()
             for row in rows:
                 try:
@@ -5608,6 +5995,7 @@ class LocalStore:
                         "UPDATE tasks SET outputs_json=?, updated_at=? WHERE id=?",
                         (outputs_json, updated_at, task_id),
                     )
+                    self._sync_task_outputs_locked(task_id, check_workflow=False)
                 self._db.commit()
             except OSError as exc:
                 self._db.rollback()
@@ -5623,11 +6011,18 @@ class LocalStore:
         if not normalized_keys:
             raise RhCliError("OUTPUT_SELECTION_EMPTY", "请选择要删除的成片。")
 
+        target_task_ids = sorted({task_id for task_id, _ in normalized_keys if task_id})
+        if not target_task_ids:
+            return {"deleted": 0, "tasks_updated": 0}
         files_to_delete: set[Path] = set()
         updates: list[tuple[str, int, str]] = []
         deleted_count = 0
         with self._lock:
-            rows = self._db.execute("SELECT id, output_dir, outputs_json FROM tasks").fetchall()
+            placeholders = ",".join("?" for _ in target_task_ids)
+            rows = self._db.execute(
+                f"SELECT id, output_dir, outputs_json FROM tasks WHERE id IN ({placeholders})",
+                target_task_ids,
+            ).fetchall()
             for row in rows:
                 try:
                     outputs = json.loads(row["outputs_json"] or "[]")
@@ -5667,6 +6062,7 @@ class LocalStore:
                         "UPDATE tasks SET outputs_json=?, updated_at=? WHERE id=?",
                         (outputs_json, updated_at, task_id),
                     )
+                    self._sync_task_outputs_locked(task_id, check_workflow=False)
                 self._db.commit()
             except OSError as exc:
                 self._db.rollback()
@@ -5774,6 +6170,148 @@ class LocalStore:
                 task[public_name] = {} if public_name in {"error_detail", "custom_inputs", "input_config"} else []
         task["workflow_id"] = str(task.get("remote_workflow_id") or task.get("local_workflow_id") or "").strip()
         return task
+
+    @staticmethod
+    def row_to_task_summary(row: sqlite3.Row) -> dict[str, Any]:
+        task = dict(row)
+        task_type = str(task.get("task_type") or "").strip().lower()
+        task["task_type"] = task_type if task_type in {"workflow", "toolbox"} else "workflow"
+        task["workflow_name"] = public_workflow_name(canonical_workflow_name(task.get("workflow_name") or "workflow.json"))
+        raw_error_detail = task.get("error_detail")
+        if raw_error_detail and raw_error_detail != "{}":
+            try:
+                task["error_detail"] = json.loads(raw_error_detail)
+            except (ValueError, TypeError):
+                task["error_detail"] = {}
+        else:
+            task["error_detail"] = {}
+        task["workflow_id"] = str(task.get("remote_workflow_id") or task.get("local_workflow_id") or "").strip()
+        task["output_file_count"] = int(task.get("output_file_count") or 0)
+        task["outputs"] = []
+        task["stage_logs"] = []
+        task["summary_only"] = True
+        return task
+
+    def task_summaries(self) -> list[dict[str, Any]]:
+        """Return lightweight task rows for frequent queue polling without parsing heavy JSON blobs."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, created_at, updated_at, started_at, completed_at, status, progress, "
+                "workflow_path, workflow_name, project_id, project_name, project_path, "
+                "key_id, account_id, instance_type, output_prefix, "
+                "dispatch_key_name, dispatch_key_site, dispatch_key_api_type, "
+                "submission_source, task_type, remote_task_id, comfyui_url, "
+                "remote_workflow_id, registered_workflow_id, local_workflow_id, "
+                "output_dir, error, error_detail, cost_type, cost, duration, output_file_count "
+                "FROM tasks ORDER BY created_at DESC"
+            ).fetchall()
+        return [self.row_to_task_summary(row) for row in rows]
+
+    def task_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._db.execute("SELECT id FROM tasks").fetchall()
+        return {str(row[0] or "") for row in rows if row[0]}
+
+    def active_task_counts_by_key(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT key_id, COUNT(*) AS count FROM tasks "
+                "WHERE status IN ('submitting','running') AND key_id IS NOT NULL AND key_id != '' "
+                "GROUP BY key_id"
+            ).fetchall()
+        return {str(row["key_id"]): int(row["count"] or 0) for row in rows}
+
+    def task_output_file_location(self, task_id: str, file_index: int) -> tuple[str, str] | None:
+        """Resolve one file output path and its task output_dir via indexed SQLite lookup."""
+        with self._lock:
+            row = self._db.execute(
+                "SELECT o.path, t.output_dir FROM task_outputs o "
+                "JOIN tasks t ON t.id = o.task_id "
+                "WHERE o.task_id=? AND o.kind='file' AND o.file_index=?",
+                (str(task_id), int(file_index)),
+            ).fetchone()
+            if row:
+                return str(row["path"] or ""), str(row["output_dir"] or "")
+            task_row = self._db.execute(
+                "SELECT outputs_synced FROM tasks WHERE id=?",
+                (str(task_id),),
+            ).fetchone()
+            if task_row and not int(task_row["outputs_synced"] or 0):
+                self._sync_task_outputs_locked(str(task_id), check_workflow=False)
+                self._db.commit()
+                row = self._db.execute(
+                    "SELECT o.path, t.output_dir FROM task_outputs o "
+                    "JOIN tasks t ON t.id = o.task_id "
+                    "WHERE o.task_id=? AND o.kind='file' AND o.file_index=?",
+                    (str(task_id), int(file_index)),
+                ).fetchone()
+                if row:
+                    return str(row["path"] or ""), str(row["output_dir"] or "")
+        return None
+
+    def query_public_outputs(self, *, kind: str = "") -> list[sqlite3.Row]:
+        """Query normalized available outputs joined with lightweight task metadata."""
+        with self._lock:
+            unsynced = self._db.execute(
+                "SELECT id FROM tasks WHERE outputs_synced = 0 OR workflow_available < 0"
+            ).fetchall()
+            if unsynced:
+                for row in unsynced:
+                    self._sync_task_outputs_locked(str(row[0]), check_workflow=True)
+                self._db.commit()
+            query = (
+                "SELECT o.task_id, o.output_index, o.file_index, o.kind, o.display_type, "
+                "o.name, o.path, o.mime, o.file_type, o.node_id, o.text_content, "
+                "o.rating, o.tags_json, o.size, o.modified_at, "
+                "t.created_at, t.started_at, t.completed_at, t.status, t.progress, "
+                "t.workflow_path, t.workflow_name, t.project_id, t.project_name, t.project_path, "
+                "t.key_id, t.account_id, t.dispatch_key_site, t.task_type, t.comfyui_url, "
+                "t.remote_workflow_id, t.registered_workflow_id, t.local_workflow_id, "
+                "t.output_dir, t.cost_type, t.cost, t.duration, t.workflow_available, "
+                "CASE WHEN LOWER(t.task_type) = 'toolbox' THEN t.custom_json ELSE '{}' END AS custom_json "
+                "FROM task_outputs o "
+                "JOIN tasks t ON t.id = o.task_id "
+                "WHERE o.available = 1"
+            )
+            params: list[Any] = []
+            if kind:
+                query += " AND o.kind = ?"
+                params.append(kind)
+            query += (
+                " ORDER BY CASE WHEN o.modified_at > 0 THEN o.modified_at ELSE t.created_at END DESC, "
+                "t.created_at DESC, o.output_index ASC"
+            )
+            return self._db.execute(query, params).fetchall()
+
+    def rated_outputs_for_tasks(self, task_ids: set[str]) -> list[sqlite3.Row]:
+        """Return rated available outputs for the given task IDs directly from SQLite."""
+        clean_ids = [str(task_id or "").strip() for task_id in task_ids if str(task_id or "").strip()]
+        if not clean_ids:
+            return []
+        with self._lock:
+            unsynced = self._db.execute(
+                "SELECT id FROM tasks WHERE outputs_synced = 0"
+            ).fetchall()
+            if unsynced:
+                for row in unsynced:
+                    self._sync_task_outputs_locked(str(row[0]), check_workflow=True)
+                self._db.commit()
+            rows: list[sqlite3.Row] = []
+            chunk_size = 500
+            for start in range(0, len(clean_ids), chunk_size):
+                chunk = clean_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    self._db.execute(
+                        "SELECT o.task_id, o.rating, t.registered_workflow_id, t.workflow_path, "
+                        "t.remote_workflow_id, t.workflow_name "
+                        "FROM task_outputs o "
+                        "JOIN tasks t ON t.id = o.task_id "
+                        f"WHERE o.available = 1 AND o.rating BETWEEN 1 AND 5 AND o.task_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                )
+            return rows
 
     def task(self, task_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -6071,6 +6609,7 @@ class LocalStore:
 
     def delete_task(self, task_id: str) -> None:
         with self._lock:
+            self._db.execute("DELETE FROM task_outputs WHERE task_id=?", (task_id,))
             self._db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
             self._db.commit()
 
@@ -6804,31 +7343,58 @@ class TaskManager:
     ) -> None:
         self.store.append_stage_log(task_id, stage, message, level=level, detail=detail)
 
-    def public_tasks(self) -> list[dict[str, Any]]:
-        result = []
-        keys = {item["id"]: item for item in self.store.keys()}
-        for task in self.store.tasks():
-            key = keys.get(task.get("key_id"))
-            snapshot_name = str(task.get("dispatch_key_name") or "").strip()
-            snapshot_site = str(task.get("dispatch_key_site") or "").strip()
-            snapshot_api_type = str(task.get("dispatch_key_api_type") or "").strip()
-            task["key_name"] = snapshot_name or (key.get("name") if key else ("自动调度" if not task.get("key_id") else "已删除 API Key"))
-            task["key_site"] = snapshot_site or (key.get("site") if key else "")
-            task["key_api_type"] = snapshot_api_type or (key.get("api_type") if key else "")
-            task["dispatch_credential_recorded"] = bool(snapshot_name)
-            task["remote_task_id"] = task.get("remote_task_id") or ""
-            task["remote_workflow_id"] = task.get("remote_workflow_id") or ""
-            task["workflow_id"] = task["remote_workflow_id"] or str(task.get("local_workflow_id") or "").strip()
-            stored_instance_type = str(task.get("instance_type") or "default").strip().lower()
-            task["instance_type"] = stored_instance_type if stored_instance_type in INSTANCE_TYPES else "default"
-            task["elapsed_ms"] = task_elapsed_ms(task)
-            result.append(task)
-        positions = {task_id: index for index, task_id in enumerate(self.store.queued_task_ids(), start=1)}
-        for task in result:
-            task["queue_position"] = positions.get(task["id"], 0)
-        return result
+    @staticmethod
+    def _format_public_task(
+        task: dict[str, Any],
+        keys: dict[str, dict[str, Any]],
+        positions: dict[str, int],
+    ) -> dict[str, Any]:
+        key = keys.get(task.get("key_id"))
+        snapshot_name = str(task.get("dispatch_key_name") or "").strip()
+        snapshot_site = str(task.get("dispatch_key_site") or "").strip()
+        snapshot_api_type = str(task.get("dispatch_key_api_type") or "").strip()
+        task["key_name"] = snapshot_name or (key.get("name") if key else ("自动调度" if not task.get("key_id") else "已删除 API Key"))
+        task["key_site"] = snapshot_site or (key.get("site") if key else "")
+        task["key_api_type"] = snapshot_api_type or (key.get("api_type") if key else "")
+        task["dispatch_credential_recorded"] = bool(snapshot_name)
+        task["remote_task_id"] = task.get("remote_task_id") or ""
+        task["remote_workflow_id"] = task.get("remote_workflow_id") or ""
+        task["workflow_id"] = task["remote_workflow_id"] or str(task.get("local_workflow_id") or "").strip()
+        stored_instance_type = str(task.get("instance_type") or "default").strip().lower()
+        task["instance_type"] = stored_instance_type if stored_instance_type in INSTANCE_TYPES else "default"
+        task["elapsed_ms"] = task_elapsed_ms(task)
+        task["queue_position"] = positions.get(task["id"], 0)
+        return task
 
-    def _active_count_for_key(self, key_id: str, local_active: dict[str, int] | None = None) -> int:
+    def public_task(self, task_id: str) -> dict[str, Any] | None:
+        task = self.store.task(task_id)
+        if not task:
+            return None
+        keys = {item["id"]: item for item in self.store.keys()}
+        positions = (
+            {tid: index for index, tid in enumerate(self.store.queued_task_ids(), start=1)}
+            if task.get("status") == "queued"
+            else {}
+        )
+        return self._format_public_task(task, keys, positions)
+
+    def public_tasks(self) -> list[dict[str, Any]]:
+        keys = {item["id"]: item for item in self.store.keys()}
+        positions = {task_id: index for index, task_id in enumerate(self.store.queued_task_ids(), start=1)}
+        return [self._format_public_task(task, keys, positions) for task in self.store.tasks()]
+
+    def public_task_summaries(self) -> list[dict[str, Any]]:
+        """Return lightweight public tasks for frequent queue polling."""
+        keys = {item["id"]: item for item in self.store.keys()}
+        positions = {task_id: index for index, task_id in enumerate(self.store.queued_task_ids(), start=1)}
+        return [self._format_public_task(task, keys, positions) for task in self.store.task_summaries()]
+
+    def _active_count_for_key(
+        self,
+        key_id: str,
+        local_active: dict[str, int] | None = None,
+        db_active: dict[str, int] | None = None,
+    ) -> int:
         if local_active is None:
             with self._lock:
                 local_count = self._active_by_key.get(key_id, 0)
@@ -6836,22 +7402,24 @@ class TaskManager:
             local_count = local_active.get(key_id, 0)
         # The SQLite count also includes work claimed by another process. The
         # max avoids double-counting this manager's in-memory mirror.
-        return max(local_count, self.store.active_task_count(key_id))
+        db_count = db_active.get(key_id, 0) if db_active is not None else self.store.active_task_count(key_id)
+        return max(local_count, db_count)
 
     def public_keys(self, account_id: str = "") -> list[dict[str, Any]]:
         with self._lock:
             active = dict(self._active_by_key)
+        db_active = self.store.active_task_counts_by_key()
         records = self.store.keys()
         account_id = str(account_id or "").strip()
         if account_id == GENERAL_ACCOUNT_ID:
             return [
-                public_key({**record, "active_tasks": self._active_count_for_key(record["id"], active)})
+                public_key({**record, "active_tasks": self._active_count_for_key(record["id"], active, db_active)})
                 for record in records
             ]
         elif account_id:
             records = [item for item in records if str(item.get("account_id") or "").strip() == account_id]
         return [
-            public_key({**record, "active_tasks": self._active_count_for_key(record["id"], active)})
+            public_key({**record, "active_tasks": self._active_count_for_key(record["id"], active, db_active)})
             for record in records
         ]
 
@@ -8238,7 +8806,10 @@ def public_state(
     if scope in {"full", "submit", "settings"}:
         result["keys"] = manager.public_keys(current_account_id)
     if scope in {"full", "submit"}:
-        result["tasks"] = manager.public_tasks()
+        if scope == "submit" and callable(getattr(manager, "public_task_summaries", None)):
+            result["tasks"] = manager.public_task_summaries()
+        else:
+            result["tasks"] = manager.public_tasks()
         result["projects"] = store.project_folders()
     if scope in {"full", "settings"}:
         result["telegram_inbound_workflows"] = manager.telegram_inbound_workflows()
@@ -8681,43 +9252,79 @@ def _dashboard_path_key(value: Any) -> str:
         return raw
 
 
+def _build_workflow_lookup(workflows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Precompute O(1) lookup tables for mapping tasks to registered library workflows."""
+    workflow_by_id: dict[str, dict[str, Any]] = {}
+    path_buckets: dict[str, list[str]] = {}
+    remote_buckets: dict[str, list[str]] = {}
+    name_buckets: dict[str, list[str]] = {}
+    for item in workflows:
+        workflow_id = str(item.get("id") or "").strip()
+        if not workflow_id:
+            continue
+        workflow_by_id[workflow_id] = item
+        path_key = _dashboard_path_key(item.get("workflow_path"))
+        if path_key:
+            path_buckets.setdefault(path_key, []).append(workflow_id)
+        remote_id = str(item.get("remote_workflow_id") or "").strip()
+        if remote_id:
+            remote_buckets.setdefault(remote_id, []).append(workflow_id)
+        name_key = canonical_workflow_name(str(item.get("name") or "").strip())
+        if name_key:
+            name_buckets.setdefault(name_key, []).append(workflow_id)
+    return {
+        "by_id": workflow_by_id,
+        "by_path": {key: ids[0] for key, ids in path_buckets.items() if len(ids) == 1},
+        "by_remote_id": {key: ids[0] for key, ids in remote_buckets.items() if len(ids) == 1},
+        "by_name": {key: ids[0] for key, ids in name_buckets.items() if len(ids) == 1},
+    }
+
+
+def _resolve_registered_workflow_id(
+    task: dict[str, Any] | sqlite3.Row,
+    lookup: dict[str, Any],
+) -> str:
+    """Resolve a task to a library workflow in O(1) using precomputed lookup maps."""
+    by_id: dict[str, dict[str, Any]] = lookup["by_id"]
+    explicit_id = str(task["registered_workflow_id"] or "").strip() if isinstance(task, sqlite3.Row) else str(task.get("registered_workflow_id") or "").strip()
+    if explicit_id in by_id:
+        return explicit_id
+
+    by_path: dict[str, str] = lookup["by_path"]
+    if by_path:
+        raw_path = task["workflow_path"] if isinstance(task, sqlite3.Row) else task.get("workflow_path")
+        task_path = _dashboard_path_key(raw_path)
+        if task_path and task_path in by_path:
+            return by_path[task_path]
+
+    by_remote_id: dict[str, str] = lookup["by_remote_id"]
+    if by_remote_id:
+        raw_remote = task["remote_workflow_id"] if isinstance(task, sqlite3.Row) else task.get("remote_workflow_id")
+        remote_id = str(raw_remote or "").strip()
+        if remote_id and remote_id in by_remote_id:
+            return by_remote_id[remote_id]
+
+    by_name: dict[str, str] = lookup["by_name"]
+    if by_name:
+        raw_name = task["workflow_name"] if isinstance(task, sqlite3.Row) else task.get("workflow_name")
+        task_name = canonical_workflow_name(str(raw_name or "").strip())
+        if task_name and task_name in by_name:
+            return by_name[task_name]
+    return ""
+
+
 def _dashboard_registered_workflow_id(
     task: dict[str, Any],
     workflows: list[dict[str, Any]],
 ) -> str:
     """Resolve a task to a library workflow, with compatibility fallbacks."""
-    workflow_by_id = {str(item.get("id") or "").strip(): item for item in workflows}
-    explicit_id = str(task.get("registered_workflow_id") or "").strip()
-    if explicit_id in workflow_by_id:
-        return explicit_id
+    return _resolve_registered_workflow_id(task, _build_workflow_lookup(workflows))
 
-    task_path = _dashboard_path_key(task.get("workflow_path"))
-    if task_path:
-        path_matches = [
-            item for item in workflows
-            if _dashboard_path_key(item.get("workflow_path")) == task_path
-        ]
-        if len(path_matches) == 1:
-            return str(path_matches[0].get("id") or "").strip()
 
-    remote_id = str(task.get("remote_workflow_id") or "").strip()
-    if remote_id:
-        remote_matches = [
-            item for item in workflows
-            if str(item.get("remote_workflow_id") or "").strip() == remote_id
-        ]
-        if len(remote_matches) == 1:
-            return str(remote_matches[0].get("id") or "").strip()
-
-    task_name = canonical_workflow_name(str(task.get("workflow_name") or "").strip())
-    if task_name:
-        name_matches = [
-            item for item in workflows
-            if canonical_workflow_name(str(item.get("name") or "").strip()) == task_name
-        ]
-        if len(name_matches) == 1:
-            return str(name_matches[0].get("id") or "").strip()
-    return ""
+def _registered_workflow_list(store: LocalStore) -> list[dict[str, Any]]:
+    summaries = getattr(store, "registered_workflow_summaries", None)
+    items = summaries() if callable(summaries) else store.workflows()
+    return [item for item in items if str(item.get("id") or "").strip()]
 
 
 def _dashboard_workflow_scores(
@@ -8727,56 +9334,78 @@ def _dashboard_workflow_scores(
     tasks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate current output-library ratings for registered workflows."""
-    workflows = [
-        item for item in store.workflows()
-        if str(item.get("id") or "").strip()
-    ]
-    tasks = tasks if tasks is not None else manager.public_tasks()
-    tasks_by_id = {
-        str(task.get("id") or "").strip(): task
-        for task in tasks
-        if str(task.get("id") or "").strip()
-    }
-    workflow_by_id = {
-        str(item.get("id") or "").strip(): item
-        for item in workflows
-    }
+    workflows = _registered_workflow_list(store)
+    lookup = _build_workflow_lookup(workflows)
+    workflow_by_id: dict[str, dict[str, Any]] = lookup["by_id"]
     score_rows: dict[str, dict[str, Any]] = {}
     task_ids_by_workflow: dict[str, set[str]] = {}
 
-    for output in public_outputs(store, manager, tasks=tasks).get("outputs", []):
-        task_id = str(output.get("task_id") or "").strip()
-        if not task_id or task_id not in active_task_ids:
-            continue
-        try:
-            rating = int(output.get("rating") or 0)
-        except (TypeError, ValueError):
-            rating = 0
-        if rating not in range(1, 6):
-            continue
-        task = tasks_by_id.get(task_id)
-        if not task:
-            continue
-        workflow_id = _dashboard_registered_workflow_id(task, workflows)
-        if workflow_id not in workflow_by_id:
-            continue
-        record = workflow_by_id[workflow_id]
-        row = score_rows.setdefault(
-            workflow_id,
-            {
-                "id": workflow_id,
-                "name": str(record.get("name") or workflow_id),
-                "account_name": str(record.get("account_name") or ""),
-                "site": str(record.get("site") or ""),
-                "total_score": 0,
-                "rated_output_count": 0,
-                "average_rating": 0,
-                "run_count": 0,
-            },
-        )
-        row["total_score"] += rating
-        row["rated_output_count"] += 1
-        task_ids_by_workflow.setdefault(workflow_id, set()).add(task_id)
+    if tasks is None and callable(getattr(store, "rated_outputs_for_tasks", None)):
+        for row in store.rated_outputs_for_tasks(active_task_ids):
+            task_id = str(row["task_id"] or "").strip()
+            rating = int(row["rating"] or 0)
+            if not task_id or rating not in range(1, 6):
+                continue
+            workflow_id = _resolve_registered_workflow_id(row, lookup)
+            if workflow_id not in workflow_by_id:
+                continue
+            record = workflow_by_id[workflow_id]
+            score_row = score_rows.setdefault(
+                workflow_id,
+                {
+                    "id": workflow_id,
+                    "name": str(record.get("name") or workflow_id),
+                    "account_name": str(record.get("account_name") or ""),
+                    "site": str(record.get("site") or ""),
+                    "total_score": 0,
+                    "rated_output_count": 0,
+                    "average_rating": 0,
+                    "run_count": 0,
+                },
+            )
+            score_row["total_score"] += rating
+            score_row["rated_output_count"] += 1
+            task_ids_by_workflow.setdefault(workflow_id, set()).add(task_id)
+    else:
+        resolved_tasks = tasks if tasks is not None else manager.public_tasks()
+        tasks_by_id = {
+            str(task.get("id") or "").strip(): task
+            for task in resolved_tasks
+            if str(task.get("id") or "").strip()
+        }
+        for output in public_outputs(store, manager, tasks=resolved_tasks).get("outputs", []):
+            task_id = str(output.get("task_id") or "").strip()
+            if not task_id or task_id not in active_task_ids:
+                continue
+            try:
+                rating = int(output.get("rating") or 0)
+            except (TypeError, ValueError):
+                rating = 0
+            if rating not in range(1, 6):
+                continue
+            task = tasks_by_id.get(task_id)
+            if not task:
+                continue
+            workflow_id = _resolve_registered_workflow_id(task, lookup)
+            if workflow_id not in workflow_by_id:
+                continue
+            record = workflow_by_id[workflow_id]
+            score_row = score_rows.setdefault(
+                workflow_id,
+                {
+                    "id": workflow_id,
+                    "name": str(record.get("name") or workflow_id),
+                    "account_name": str(record.get("account_name") or ""),
+                    "site": str(record.get("site") or ""),
+                    "total_score": 0,
+                    "rated_output_count": 0,
+                    "average_rating": 0,
+                    "run_count": 0,
+                },
+            )
+            score_row["total_score"] += rating
+            score_row["rated_output_count"] += 1
+            task_ids_by_workflow.setdefault(workflow_id, set()).add(task_id)
 
     rows = list(score_rows.values())
     for row in rows:
@@ -8844,8 +9473,12 @@ def public_dashboard(
     elif account_id:
         selected_account = account_by_id.get(account_id)
         account_filter_name = str(selected_account.get("name") if selected_account else next((item["name"] for item in account_options if item["id"] == account_id), "账号已删除"))
-    current_tasks = manager.public_tasks()
-    current_task_ids = {str(task.get("id") or "") for task in current_tasks}
+    if callable(getattr(store, "task_ids", None)):
+        current_task_ids = store.task_ids()
+        current_tasks = None
+    else:
+        current_tasks = manager.public_tasks()
+        current_task_ids = {str(task.get("id") or "") for task in current_tasks}
     active_task_ids = {str(record.get("task_id") or "") for record in active_records}
     workflow_scores = _dashboard_workflow_scores(store, manager, active_task_ids, tasks=current_tasks)
 
@@ -9136,6 +9769,89 @@ def public_output_media(
     output_filters = dict(filters or {})
     if project_id and "project_id" not in output_filters:
         output_filters["project_id"] = project_id
+
+    store = getattr(manager, "store", None)
+    if store is not None and callable(getattr(store, "query_public_outputs", None)):
+        for row in store.query_public_outputs(kind="file"):
+            task_id = str(row["task_id"] or "").strip()
+            if not task_id:
+                continue
+            try:
+                tags = _output_tags(json.loads(row["tags_json"] or "[]"))
+            except (TypeError, ValueError):
+                tags = []
+            if tag not in tags:
+                continue
+            raw_path = str(row["path"] or "").strip()
+            if not raw_path:
+                continue
+            task_output_root = Path(str(row["output_dir"] or "")).expanduser().resolve()
+            file_path = Path(raw_path).expanduser().resolve()
+            try:
+                mime = str(row["mime"] or mimetypes.guess_type(str(file_path))[0] or "")
+                if not file_path.is_file() or task_output_root not in file_path.parents:
+                    continue
+                if not mime.startswith(("image/", "video/", "audio/")):
+                    continue
+            except OSError:
+                continue
+            if mime.startswith("image/"):
+                display_type = "image"
+            elif mime.startswith("video/"):
+                display_type = "video"
+            else:
+                display_type = "audio"
+            rating = int(row["rating"] or 0)
+            if rating not in range(1, 6):
+                rating = 0
+            task_type = str(row["task_type"] or "workflow").strip().lower()
+            try:
+                custom_inputs = json.loads(row["custom_json"] or "{}") if task_type == "toolbox" else {}
+            except (TypeError, ValueError):
+                custom_inputs = {}
+            feature = output_feature_key(
+                {
+                    "task_type": task_type,
+                    "local_workflow_id": row["local_workflow_id"],
+                    "custom_inputs": custom_inputs,
+                }
+            )
+            workflow_name = public_workflow_name(canonical_workflow_name(row["workflow_name"] or "workflow.json"))
+            output_item = {
+                "id": f"{task_id}:file:{int(row['file_index'] or 0)}",
+                "kind": "file",
+                "display_type": display_type,
+                "name": str(row["name"] or file_path.name),
+                "task_id": task_id,
+                "account_id": str(row["account_id"] or "").strip(),
+                "project_id": str(row["project_id"] or "").strip(),
+                "project_name": str(row["project_name"] or "").strip(),
+                "task_name": workflow_name or task_id,
+                "feature": feature,
+                "feature_tag": output_feature_label(feature),
+                "task_created_at": int(row["created_at"] or 0),
+                "rating": rating,
+                "tags": tags,
+                "output_index": int(row["output_index"] or 0),
+                "file_index": int(row["file_index"] or 0),
+            }
+            if not matches_public_output_filters(output_item, output_filters):
+                continue
+            task_name = safe_name(workflow_name, task_id)
+            task_folder = safe_name(task_id, "task")
+            filename = safe_name(str(row["name"] or file_path.name), file_path.name)
+            archive_name = f"{task_name}/{task_folder}/{filename}"
+            if archive_name in used_archive_names:
+                stem = Path(filename).stem or "output"
+                suffix = Path(filename).suffix
+                counter = 2
+                while archive_name in used_archive_names:
+                    archive_name = f"{task_name}/{task_folder}/{stem} ({counter}){suffix}"
+                    counter += 1
+            used_archive_names.add(archive_name)
+            media.append({"path": file_path, "archive_name": archive_name, "mime": mime})
+        return media
+
     for task in manager.public_tasks():
         task_id = str(task.get("id") or "").strip()
         if not task_id:
@@ -9214,6 +9930,7 @@ def public_outputs(
     manager: TaskManager,
     *,
     tasks: list[dict[str, Any]] | None = None,
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """Return locally available task artifacts for the output library page."""
     artifacts: list[dict[str, Any]] = []
@@ -9221,10 +9938,194 @@ def public_outputs(
     rating_counts = {"unrated": 0, **{str(score): 0 for score in range(1, 6)}}
     tag_counts: dict[str, int] = {"案例": 0}
     feature_counts: dict[str, int] = {key: 0 for key in OUTPUT_FEATURE_TAGS}
-    registered_workflows = [
-        item for item in store.workflows()
-        if str(item.get("id") or "").strip()
-    ]
+    registered_workflows = _registered_workflow_list(store)
+    workflow_lookup = _build_workflow_lookup(registered_workflows)
+
+    if tasks is None and callable(getattr(store, "query_public_outputs", None)):
+        if refresh and callable(getattr(store, "refresh_outputs_index", None)):
+            store.refresh_outputs_index()
+        keys_by_id: dict[str, dict[str, Any]] | None = None
+        task_cache: dict[str, tuple[str, str, str, str, str, int | None, bool, str, str]] = {}
+        for row in store.query_public_outputs():
+            task_id = str(row["task_id"] or "").strip()
+            if not task_id:
+                continue
+            cached = task_cache.get(task_id)
+            if cached is None:
+                task_type = str(row["task_type"] or "workflow").strip().lower()
+                task_type = task_type if task_type in {"workflow", "toolbox"} else "workflow"
+                task_workflow_id = str(row["remote_workflow_id"] or row["local_workflow_id"] or "").strip()
+                registered_workflow_id = _resolve_registered_workflow_id(row, workflow_lookup)
+                key_site = str(row["dispatch_key_site"] or "").strip()
+                if not key_site and row["key_id"]:
+                    if keys_by_id is None:
+                        keys_by_id = {str(item.get("id") or ""): item for item in store.keys()}
+                    matched_key = keys_by_id.get(str(row["key_id"] or ""))
+                    key_site = str(matched_key.get("site") or "").strip() if matched_key else ""
+                try:
+                    custom_inputs = json.loads(row["custom_json"] or "{}") if task_type == "toolbox" else {}
+                except (TypeError, ValueError):
+                    custom_inputs = {}
+                feature = output_feature_key(
+                    {
+                        "task_type": task_type,
+                        "local_workflow_id": row["local_workflow_id"],
+                        "custom_inputs": custom_inputs,
+                    }
+                )
+                feature_tag = output_feature_label(feature)
+                task_generation = task_generation_ms(
+                    {
+                        "task_type": task_type,
+                        "duration": row["duration"],
+                        "progress": row["progress"],
+                        "started_at": row["started_at"],
+                        "completed_at": row["completed_at"],
+                    }
+                )
+                workflow_available = bool(int(row["workflow_available"] or 0))
+                task_name = public_workflow_name(canonical_workflow_name(row["workflow_name"] or "workflow.json")) or task_id
+                cached = (
+                    task_type,
+                    task_workflow_id,
+                    registered_workflow_id,
+                    key_site,
+                    feature,
+                    task_generation,
+                    workflow_available,
+                    feature_tag,
+                    task_name,
+                )
+                task_cache[task_id] = cached
+            else:
+                (
+                    task_type,
+                    task_workflow_id,
+                    registered_workflow_id,
+                    key_site,
+                    feature,
+                    task_generation,
+                    workflow_available,
+                    feature_tag,
+                    task_name,
+                ) = cached
+
+            rating = int(row["rating"] or 0)
+            if rating not in range(1, 6):
+                rating = 0
+            try:
+                tags = _output_tags(json.loads(row["tags_json"] or "[]"))
+            except (TypeError, ValueError):
+                tags = []
+            for tag in tags:
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+
+            kind = str(row["kind"] or "file")
+            account_id = str(row["account_id"] or "").strip()
+            project_id = str(row["project_id"] or "").strip()
+            project_name = str(row["project_name"] or "").strip()
+            project_path = str(row["project_path"] or "").strip()
+            output_index = int(row["output_index"] or 0)
+
+            if kind == "text":
+                text = str(row["text_content"] or "")
+                if not text.strip():
+                    continue
+                type_counts["text"] += 1
+                artifacts.append(
+                    {
+                        "id": f"{task_id}:text:{len(artifacts)}",
+                        "kind": "text",
+                        "display_type": "text",
+                        "name": str(row["name"] or f"文本输出 · {row['node_id'] or 'output'}"),
+                        "text": text,
+                        "node_id": str(row["node_id"] or ""),
+                        "task_id": task_id,
+                        "registered_workflow_id": registered_workflow_id,
+                        "workflow_id": task_workflow_id,
+                        "task_type": task_type,
+                        "account_id": account_id,
+                        "project_id": project_id,
+                        "project_name": project_name,
+                        "project_path": project_path,
+                        "workflow_available": workflow_available,
+                        "output_index": output_index,
+                        "rating": rating,
+                        "tags": tags,
+                        "task_name": task_name,
+                        "key_site": key_site,
+                        "feature": feature,
+                        "feature_tag": feature_tag,
+                        "task_status": str(row["status"] or ""),
+                        "task_created_at": int(row["created_at"] or 0),
+                        "task_completed_at": int(row["completed_at"] or 0),
+                        "task_generation_ms": task_generation,
+                        "cost_type": str(row["cost_type"] or ""),
+                        "cost": str(row["cost"] or ""),
+                    }
+                )
+                rating_counts[str(rating) if rating else "unrated"] += 1
+                feature_counts[feature] += 1
+                continue
+
+            if kind != "file":
+                continue
+            display_type = str(row["display_type"] or "other")
+            if display_type not in type_counts:
+                display_type = "other"
+            type_counts[display_type] += 1
+            current_index = int(row["file_index"] or 0)
+            artifacts.append(
+                {
+                    "id": f"{task_id}:file:{current_index}",
+                    "kind": "file",
+                    "display_type": display_type,
+                    "name": str(row["name"] or ""),
+                    "mime": str(row["mime"] or "application/octet-stream"),
+                    "file_type": str(row["file_type"] or "file"),
+                    "node_id": str(row["node_id"] or ""),
+                    "task_id": task_id,
+                    "registered_workflow_id": registered_workflow_id,
+                    "workflow_id": task_workflow_id,
+                    "task_type": task_type,
+                    "account_id": account_id,
+                    "project_id": project_id,
+                    "project_name": project_name,
+                    "project_path": project_path,
+                    "workflow_available": workflow_available,
+                    "output_index": output_index,
+                    "rating": rating,
+                    "tags": tags,
+                    "task_name": task_name,
+                    "key_site": key_site,
+                    "feature": feature,
+                    "feature_tag": feature_tag,
+                    "task_status": str(row["status"] or ""),
+                    "task_created_at": int(row["created_at"] or 0),
+                    "task_completed_at": int(row["completed_at"] or 0),
+                    "task_generation_ms": task_generation,
+                    "cost_type": str(row["cost_type"] or ""),
+                    "cost": str(row["cost"] or ""),
+                    "file_index": current_index,
+                    "size": int(row["size"] or 0),
+                    "modified_at": int(row["modified_at"] or 0),
+                }
+            )
+            rating_counts[str(rating) if rating else "unrated"] += 1
+            feature_counts[feature] += 1
+
+        return {
+            "outputs": artifacts,
+            "projects": store.project_folders(),
+            "summary": {
+                "total": len(artifacts),
+                "tasks": len({item["task_id"] for item in artifacts}),
+                "rating_counts": rating_counts,
+                "tag_counts": tag_counts,
+                "feature_counts": feature_counts,
+                **type_counts,
+            },
+        }
 
     tasks = tasks if tasks is not None else manager.public_tasks()
     for task in tasks:
@@ -9239,7 +10140,7 @@ def public_outputs(
         workflow_available = task_snapshot_path.is_file() or task_workflow_path.is_file() or task_manifest_path.is_file()
         task_type = str(task.get("task_type") or "workflow").strip().lower()
         task_workflow_id = str(task.get("workflow_id") or task.get("remote_workflow_id") or task.get("local_workflow_id") or "").strip()
-        registered_workflow_id = _dashboard_registered_workflow_id(task, registered_workflows)
+        registered_workflow_id = _resolve_registered_workflow_id(task, workflow_lookup)
         account_id = str(task.get("account_id") or "").strip()
         key_site = str(task.get("dispatch_key_site") or task.get("key_site") or "").strip()
         project_id = str(task.get("project_id") or "").strip()

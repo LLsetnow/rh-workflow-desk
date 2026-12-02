@@ -1421,7 +1421,8 @@ class LocalHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/outputs":
             store, manager = self.state
-            self._json(200, public_outputs(store, manager))
+            refresh = parse_qs(parsed_url.query).get("refresh", [""])[0].strip().lower() in {"1", "true", "yes"}
+            self._json(200, public_outputs(store, manager, refresh=refresh))
             return
         if path == "/api/projects":
             store, _ = self.state
@@ -1588,8 +1589,8 @@ class LocalHandler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/tasks/"):
             task_id = path.rsplit("/", 1)[-1]
-            store, _ = self.state
-            task = store.task(task_id)
+            _, manager = self.state
+            task = manager.public_task(task_id)
             if not task:
                 self._json(404, {"code": "TASK_NOT_FOUND", "message": "找不到任务"})
             else:
@@ -2435,13 +2436,14 @@ class LocalHandler(BaseHTTPRequestHandler):
             task_id = parts[3]
             index = int(parts[5])
             store, _ = self.state
-            task = store.task(task_id)
-            if not task:
+            location = store.task_output_file_location(task_id, index)
+            if location is None:
                 raise FileNotFoundError
-            outputs = [item for item in task.get("outputs", []) if item.get("kind") == "file"]
-            output = outputs[index]
-            file_path = Path(output["path"]).resolve()
-            allowed = Path(task["output_dir"]).resolve()
+            raw_file_path, raw_output_dir = location
+            if not raw_file_path:
+                raise FileNotFoundError
+            file_path = Path(raw_file_path).resolve()
+            allowed = Path(raw_output_dir).resolve()
             if allowed not in file_path.parents or not file_path.is_file():
                 raise FileNotFoundError
         except (ValueError, IndexError, KeyError, OSError):

@@ -44,7 +44,8 @@ backend/
 
 - `data/keys.json`：本地 API Key 和 `api_key_strategy` 调度策略；仪表盘余额按 `account_id` 每个账号只选最近一次成功查询的一个 API Key，同一账号的其他 Key 不参与余额累加，无法识别账号的旧 Key 按站点归并。
 - `data/accounts.json`：账号名称、站点和签到状态，不保存密码或 token。
-- `data/tasks.sqlite3`：任务历史、状态、远程 taskId、注册工作流关联、项目归属、任务级工作流/提示词组/manifest 快照路径、阶段日志、消耗和脱敏错误详情。
+- `data/tasks.sqlite3`：任务历史、状态、远程 taskId、注册工作流关联、项目归属、任务级工作流/提示词组/manifest 快照路径、阶段日志、消耗和脱敏错误详情；并包含规范化的 `task_outputs` 成片索引表和相关二级索引。
+- `data/tasks.sqlite3` 中的 `task_outputs`：按 `(task_id, output_index)` 存储成片路径、媒体类型、大小、修改时间、评分、标签、文本内容与磁盘可用性，启动时自动从历史 `tasks.outputs_json` 幂等回填并在后台核对磁盘文件。成片页常规打开 `GET /api/outputs` 与仪表盘评分排行直接走 SQLite 联表查询；点击“刷新”按钮请求 `GET /api/outputs?refresh=1` 时重新核对磁盘文件存在状态。任务提交页轮询 `GET /api/state?scope=submit` 返回轻量任务摘要，打开任务详情弹窗时再按需请求 `GET /api/tasks/<task_id>` 加载完整阶段日志与产物。
 - `data/tasks.sqlite3` 中的 `usage_records`：独立用量台账，保存提交次数、积分或 RH 币消耗、处理时长和产物数量；任务删除后仍保留，积分与历史 RH 币分开统计。
 - `data/workflow/<workflow_id>/workflow_api.json`：工作流库条目中的 API 工作流文件；它是完整工作流包的一部分，不代表用户当前正在编辑的临时快照。
 - `data/workflow/<workflow_id>/prompt_group.json`：工作流包内部的提示词组文件。提示词组不作为工作流页面中的独立用户资源展示。

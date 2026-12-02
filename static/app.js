@@ -20,8 +20,10 @@
   var taskStatusSnapshot = null;
   var completedTaskNotices = {};
   var activeTaskId = "";
+  var activeTaskSummaryRevision = "";
   var activeTaskRevision = "";
   var activeTaskOutputKey = "";
+  var activeTaskDetailSeq = 0;
   var draftSaveTimer = 0;
   var submitButtonLabel = "";
   var submitButtonGlyph = "";
@@ -1101,7 +1103,9 @@
     var visibleTasks = tasks.slice(start, start + TASK_PAGE_SIZE);
     list.innerHTML = visibleTasks.map(function (task) {
       var displayName = taskDisplayName(task);
-      var outputCount = (task.outputs || []).filter(function (item) { return item.kind === "file"; }).length;
+      var outputCount = typeof task.output_file_count === "number"
+        ? task.output_file_count
+        : (task.outputs || []).filter(function (item) { return item.kind === "file"; }).length;
       var outputLabel = outputCount ? outputCount + " 个产物" : (task.status === "completed" ? "无文件产物" : "");
       var costLabel = formatTaskCost(task);
       var durationLabel = formatTaskDuration(task);
@@ -4249,8 +4253,10 @@
   function closeTaskModal() {
     stopTaskMedia();
     activeTaskId = "";
+    activeTaskSummaryRevision = "";
     activeTaskRevision = "";
     activeTaskOutputKey = "";
+    activeTaskDetailSeq += 1;
     window.RHMotion.closeModal("taskModal");
   }
 
@@ -4262,10 +4268,30 @@
     }).join("\u0002");
   }
 
+  function taskSummaryRevision(task) {
+    return [task.updated_at, task.status, task.progress, task.output_file_count, task.error].map(function (value) {
+      return String(value == null ? "" : value);
+    }).join("\u0003");
+  }
+
   function taskDetailRevision(task) {
     return [task.updated_at, task.status, task.progress, task.stage_logs, task.outputs].map(function (value) {
       try { return JSON.stringify(value == null ? "" : value); } catch (error) { return String(value == null ? "" : value); }
     }).join("\u0003");
+  }
+
+  function fetchOpenTaskDetail(taskId, forceOutputs) {
+    var seq = ++activeTaskDetailSeq;
+    return request("/api/tasks/" + encodeURIComponent(taskId)).then(function (fullTask) {
+      if (seq !== activeTaskDetailSeq || activeTaskId !== String(taskId || "")) return;
+      var revision = taskDetailRevision(fullTask);
+      if (!forceOutputs && revision === activeTaskRevision) return;
+      activeTaskRevision = revision;
+      var outputKey = taskOutputKey(fullTask);
+      var renderOutputs = Boolean(forceOutputs) || outputKey !== activeTaskOutputKey;
+      activeTaskOutputKey = outputKey;
+      renderTaskDetail(fullTask, renderOutputs);
+    }).catch(function () {});
   }
 
   function renderTaskOutputs(task) {
@@ -4311,6 +4337,17 @@
 
   function openTask(task) {
     activeTaskId = String(task && task.id || "");
+    activeTaskSummaryRevision = taskSummaryRevision(task);
+    if (task && task.summary_only) {
+      activeTaskRevision = "";
+      activeTaskOutputKey = "";
+      renderTaskDetail(task, false);
+      var outputs = $("modalOutputs");
+      if (outputs) outputs.innerHTML = '<div class="output-empty">正在读取任务产物…</div>';
+      window.RHMotion.openModal("taskModal", "closeModal");
+      fetchOpenTaskDetail(activeTaskId, true);
+      return;
+    }
     activeTaskRevision = taskDetailRevision(task);
     activeTaskOutputKey = taskOutputKey(task);
     renderTaskDetail(task, true);
@@ -4322,8 +4359,17 @@
     var task = (tasks || []).find(function (item) { return String(item && item.id || "") === activeTaskId; });
     if (!task) {
       activeTaskId = "";
+      activeTaskSummaryRevision = "";
       activeTaskRevision = "";
       activeTaskOutputKey = "";
+      activeTaskDetailSeq += 1;
+      return;
+    }
+    if (task.summary_only) {
+      var summaryRevision = taskSummaryRevision(task);
+      if (summaryRevision === activeTaskSummaryRevision) return;
+      activeTaskSummaryRevision = summaryRevision;
+      fetchOpenTaskDetail(activeTaskId, false);
       return;
     }
     var revision = taskDetailRevision(task);

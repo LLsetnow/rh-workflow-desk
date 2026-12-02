@@ -2345,7 +2345,8 @@
   }
   function loadOutputs(showMessage) {
     $("refreshOutputs").disabled = true;
-    Promise.all([request("/api/outputs"), request("/api/state?scope=outputs")]).then(function (results) {
+    var outputsUrl = showMessage ? "/api/outputs?refresh=1" : "/api/outputs";
+    Promise.all([request(outputsUrl), request("/api/state?scope=outputs")]).then(function (results) {
       var data = results[0];
       var settings = results[1] && results[1].settings && results[1].settings.telegram;
       state.outputs = Array.isArray(data.outputs) ? data.outputs : [];
