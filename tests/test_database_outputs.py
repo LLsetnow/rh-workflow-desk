@@ -226,3 +226,61 @@ def test_keys_and_accounts_json_reads_use_stat_cache_and_refresh_on_disk_changes
     finally:
         store.close()
         store._db.close()
+
+
+def test_reopened_store_skips_redundant_startup_backfill_and_caches_telegram_inbound_workflows(tmp_path, monkeypatch):
+    _configure_web_paths(tmp_path, monkeypatch)
+    store = web_app.LocalStore()
+    output_root = tmp_path / "data" / "outputs"
+    task_id = "task_startup_fast"
+    task_folder = output_root / task_id
+    task_folder.mkdir(parents=True)
+    image_path = task_folder / "out.png"
+    image_path.write_bytes(b"png")
+    try:
+        account = store.add_account("主账号", "ai")
+        store.save_workflow(
+            "tg-image.json",
+            json.dumps({"1": {"class_type": "LoadImage", "inputs": {"image": "a.png"}}}),
+            account_id=account["id"],
+            remote_workflow_id="remote-1",
+        )
+        store.create_task(
+            {
+                "id": task_id,
+                "created_at": 1000,
+                "workflow_path": str(tmp_path / "tg-image.json"),
+                "workflow_name": "tg-image.json",
+                "files": {},
+                "prompts": {},
+                "output_dir": str(output_root),
+            }
+        )
+        store.update_task(
+            task_id,
+            status="completed",
+            completed_at=2000,
+            outputs_json=json.dumps([{"kind": "file", "path": str(image_path), "mime": "image/png"}]),
+        )
+    finally:
+        store.close()
+        store._db.close()
+
+    reopened = web_app.LocalStore()
+    try:
+        # Already synced image task should not trigger any background reconcile or ffprobe work.
+        assert reopened._outputs_reconcile_task_ids == []
+        assert reopened._usage_backfill_task_ids == []
+
+        # Telegram inbound workflow lookup should not call workflow_detail() or re-read unchanged JSON files.
+        def _fail_detail(_workflow_id):
+            raise AssertionError("telegram_inbound_workflows should not invoke workflow_detail()")
+
+        monkeypatch.setattr(reopened, "workflow_detail", _fail_detail)
+        first = reopened.telegram_inbound_workflows()
+        assert len(first) == 1
+        second = reopened.telegram_inbound_workflows()
+        assert second == first
+    finally:
+        reopened.close()
+        reopened._db.close()

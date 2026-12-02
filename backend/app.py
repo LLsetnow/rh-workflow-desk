@@ -1800,6 +1800,7 @@ class LocalStore:
         self._keys_file_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
         self._accounts_file_cache: tuple[tuple[str, int, int, int], dict[str, Any]] | None = None
         self._workflow_analysis_cache: dict[tuple[str, int, int, int], tuple[dict[str, Any], dict[str, Any], int, str]] = {}
+        self._telegram_inbound_cache: dict[tuple[Any, ...], dict[str, Any] | None] = {}
         self._db = sqlite3.connect(DB_PATH, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -1853,7 +1854,9 @@ class LocalStore:
               duration TEXT,
               outputs_synced INTEGER NOT NULL DEFAULT 0,
               workflow_available INTEGER NOT NULL DEFAULT -1,
-              output_file_count INTEGER NOT NULL DEFAULT 0
+              output_file_count INTEGER NOT NULL DEFAULT 0,
+              project_synced INTEGER NOT NULL DEFAULT 0,
+              manifest_feature_synced INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -1974,6 +1977,8 @@ class LocalStore:
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_created_at ON tasks(status, created_at ASC)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_key_status ON tasks(key_id, status)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_registered_workflow_id ON tasks(registered_workflow_id)")
+        self._db.execute("CREATE INDEX IF NOT EXISTS idx_tasks_startup_sync ON tasks(project_synced, manifest_feature_synced)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_task_outputs_available_sort ON task_outputs(available, modified_at DESC, task_id)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_task_outputs_rating ON task_outputs(rating)")
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_task_outputs_kind_available ON task_outputs(kind, available)")
@@ -2049,6 +2054,10 @@ class LocalStore:
             self._db.execute("ALTER TABLE tasks ADD COLUMN workflow_available INTEGER NOT NULL DEFAULT -1")
         if "output_file_count" not in columns:
             self._db.execute("ALTER TABLE tasks ADD COLUMN output_file_count INTEGER NOT NULL DEFAULT 0")
+        if "project_synced" not in columns:
+            self._db.execute("ALTER TABLE tasks ADD COLUMN project_synced INTEGER NOT NULL DEFAULT 0")
+        if "manifest_feature_synced" not in columns:
+            self._db.execute("ALTER TABLE tasks ADD COLUMN manifest_feature_synced INTEGER NOT NULL DEFAULT 0")
         remote_queue_columns = {
             str(row[1]) for row in self._db.execute("PRAGMA table_info(remote_queue_cooldowns)").fetchall()
         }
@@ -3229,18 +3238,29 @@ class LocalStore:
         if not self._package_layout_enabled():
             return
         records = self._read_workflow_registry()
-        changed = False
-        for record in records:
-            workflow_id = str(record.get("id") or "").strip()
-            if not workflow_id or not self._workflow_file_path(workflow_id).is_file():
-                continue
-            cursor = self._db.execute(
-                "UPDATE tasks SET workflow_path=? WHERE registered_workflow_id=? AND workflow_path!=?",
-                (str(self._workflow_file_path(workflow_id).resolve()), workflow_id, str(self._workflow_file_path(workflow_id).resolve())),
-            )
-            changed = changed or cursor.rowcount > 0
-        if changed:
-            self._db.commit()
+        with self._lock:
+            changed = False
+            for record in records:
+                workflow_id = str(record.get("id") or "").strip()
+                if not workflow_id:
+                    continue
+                workflow_file = self._workflow_file_path(workflow_id)
+                if not workflow_file.is_file():
+                    continue
+                resolved = str(workflow_file.resolve())
+                stale = self._db.execute(
+                    "SELECT 1 FROM tasks WHERE registered_workflow_id=? AND workflow_path!=? LIMIT 1",
+                    (workflow_id, resolved),
+                ).fetchone()
+                if not stale:
+                    continue
+                cursor = self._db.execute(
+                    "UPDATE tasks SET workflow_path=? WHERE registered_workflow_id=? AND workflow_path!=?",
+                    (resolved, workflow_id, resolved),
+                )
+                changed = changed or cursor.rowcount > 0
+            if changed:
+                self._db.commit()
 
     def _registry_workflow_file_path(self, workflow_id: str, record: dict[str, Any] | None = None) -> Path:
         """Resolve an indexed workflow path without allowing registry traversal."""
@@ -4041,9 +4061,29 @@ class LocalStore:
                 continue
             if not str(record.get("account_id") or "").strip() or not str(record.get("remote_workflow_id") or "").strip():
                 continue
+            raw_path = str(record.get("workflow_path") or "").strip()
+            if not raw_path:
+                continue
+            path = Path(raw_path)
             try:
-                file_input = telegram_inbound_file_input(self.workflow_detail(workflow_id), media_type)
-            except (RhCliError, OSError, ValueError):
+                stat = path.stat()
+            except OSError:
+                continue
+            input_config = record.get("input_config") if isinstance(record.get("input_config"), dict) else None
+            config_key = json.dumps(input_config, ensure_ascii=False, sort_keys=True) if input_config else ""
+            cache_key = (str(path), int(stat.st_ino), int(stat.st_mtime_ns), int(stat.st_size), media_type, config_key)
+            if cache_key in self._telegram_inbound_cache:
+                file_input = self._telegram_inbound_cache[cache_key]
+            else:
+                try:
+                    workflow = json.loads(path.read_text(encoding="utf-8"))
+                    file_input = telegram_inbound_file_input({"record": record, "workflow": workflow}, media_type)
+                except (RhCliError, OSError, ValueError):
+                    file_input = None
+                if len(self._telegram_inbound_cache) >= 512:
+                    self._telegram_inbound_cache.clear()
+                self._telegram_inbound_cache[cache_key] = file_input
+            if not file_input:
                 continue
             result.append(
                 {
@@ -4511,12 +4551,22 @@ class LocalStore:
             return False
         return sorted(recorded_signatures) == sorted(existing_signatures)
 
-    def _mark_task_workflow_available(self, task_id: Any) -> None:
+    def _mark_task_workflow_available(self, task_id: Any, *, manifest_feature_synced: bool = False) -> None:
         clean_id = str(task_id or "").strip()
         if not clean_id:
             return
         with self._lock:
-            self._db.execute("UPDATE tasks SET workflow_available=1 WHERE id=? AND workflow_available != 1", (clean_id,))
+            if manifest_feature_synced:
+                self._db.execute(
+                    "UPDATE tasks SET workflow_available=1, manifest_feature_synced=1 "
+                    "WHERE id=? AND (workflow_available != 1 OR manifest_feature_synced != 1)",
+                    (clean_id,),
+                )
+            else:
+                self._db.execute(
+                    "UPDATE tasks SET workflow_available=1 WHERE id=? AND workflow_available != 1",
+                    (clean_id,),
+                )
             self._db.commit()
 
     def save_task_workflow_snapshot(self, task: dict[str, Any], workflow: dict[str, Any]) -> Path:
@@ -4579,18 +4629,27 @@ class LocalStore:
     def _backfill_task_replay_snapshots(self) -> None:
         """Bind legacy task folders that already contain a prompt-group snapshot."""
         with self._lock:
-            rows = self._db.execute("SELECT * FROM tasks").fetchall()
+            rows = self._db.execute(
+                "SELECT id, output_dir, workflow_snapshot_path, prompt_group_snapshot_path, manifest_path "
+                "FROM tasks WHERE manifest_path IS NULL OR manifest_path = '' "
+                "OR prompt_group_snapshot_path IS NULL OR prompt_group_snapshot_path = ''"
+            ).fetchall()
 
         for row in rows:
-            task = self.row_to_task(row)
-            task_id = str(task.get("id") or "").strip()
+            light_task = dict(row)
+            task_id = str(light_task.get("id") or "").strip()
             if not task_id:
+                continue
+            prompt_group_path = self.task_prompt_group_snapshot_path(light_task)
+            if not prompt_group_path.is_file():
+                continue
+            task = self.task(task_id)
+            if not task:
                 continue
             prompt_group = self.load_task_prompt_group_snapshot(task)
             if prompt_group is None:
                 continue
 
-            prompt_group_path = self.task_prompt_group_snapshot_path(task)
             manifest_path = self.task_manifest_path(task)
             changes: dict[str, str] = {}
             if not str(task.get("prompt_group_snapshot_path") or "").strip():
@@ -4621,59 +4680,109 @@ class LocalStore:
 
     def _backfill_toolbox_manifests(self) -> None:
         """Give older local Codex/media tasks the same replay manifest contract."""
-        for task in self.tasks():
-            if str(task.get("task_type") or "").strip().lower() != "toolbox":
-                continue
-            task_id = str(task.get("id") or "").strip()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, created_at, workflow_name, task_type, local_workflow_id, manifest_path, "
+                "output_dir, input_json, prompt_json, custom_json "
+                "FROM tasks WHERE LOWER(TRIM(task_type)) = 'toolbox'"
+            ).fetchall()
+        for row in rows:
+            task_id = str(row["id"] or "").strip()
             if not task_id:
                 continue
-            custom = task.get("custom_inputs") if isinstance(task.get("custom_inputs"), dict) else {}
-            local_id = str(task.get("local_workflow_id") or "").strip() or toolbox_workflow_id(
+            try:
+                custom = json.loads(row["custom_json"] or "{}")
+            except (TypeError, ValueError):
+                custom = {}
+            if not isinstance(custom, dict):
+                custom = {}
+            local_id = str(row["local_workflow_id"] or "").strip() or toolbox_workflow_id(
                 custom.get("tool"), custom.get("mode")
             )
-            manifest_path = self.task_manifest_path(task)
+            light_task = {
+                "id": task_id,
+                "output_dir": row["output_dir"],
+                "manifest_path": row["manifest_path"],
+            }
+            manifest_path = self.task_manifest_path(light_task)
             changes: dict[str, str] = {}
-            if str(task.get("local_workflow_id") or "").strip() != local_id:
+            if str(row["local_workflow_id"] or "").strip() != local_id:
                 changes["local_workflow_id"] = local_id
-            if str(task.get("manifest_path") or "").strip() != str(manifest_path):
+            if str(row["manifest_path"] or "").strip() != str(manifest_path):
                 changes["manifest_path"] = str(manifest_path)
             if changes:
                 self.update_task(task_id, **changes)
-                task = self.task(task_id) or {**task, **changes}
             if not manifest_path.is_file():
-                self.save_toolbox_manifest(task)
+                full_task = self.task(task_id)
+                if full_task:
+                    self.save_toolbox_manifest(full_task)
 
     def _backfill_manifest_features(self) -> None:
         """Add the uniform feature descriptor to existing task manifests."""
-        for task in self.tasks():
-            manifest_path = self.task_manifest_path(task)
-            if not manifest_path.is_file():
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, output_dir, manifest_path, task_type, local_workflow_id, custom_json "
+                "FROM tasks WHERE manifest_feature_synced = 0"
+            ).fetchall()
+        if not rows:
+            return
+        synced_ids: list[str] = []
+        for row in rows:
+            task_id = str(row["id"] or "").strip()
+            if not task_id:
                 continue
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(manifest, dict):
-                continue
-            feature = task_feature_for_task(task)
-            if manifest.get("feature") == feature:
-                continue
-            manifest["feature"] = feature
-            temporary = manifest_path.with_suffix(".json.tmp")
-            try:
-                temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                temporary.replace(manifest_path)
-            finally:
-                if temporary.exists():
-                    temporary.unlink()
+            light_task: dict[str, Any] = {
+                "id": task_id,
+                "output_dir": row["output_dir"],
+                "manifest_path": row["manifest_path"],
+                "task_type": row["task_type"],
+                "local_workflow_id": row["local_workflow_id"],
+            }
+            manifest_path = self.task_manifest_path(light_task)
+            if manifest_path.is_file():
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    manifest = None
+                if isinstance(manifest, dict):
+                    try:
+                        custom = json.loads(row["custom_json"] or "{}")
+                    except (TypeError, ValueError):
+                        custom = {}
+                    light_task["custom_inputs"] = custom if isinstance(custom, dict) else {}
+                    feature = task_feature_for_task(light_task)
+                    if manifest.get("feature") != feature:
+                        manifest["feature"] = feature
+                        temporary = manifest_path.with_suffix(".json.tmp")
+                        try:
+                            temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                            temporary.replace(manifest_path)
+                        finally:
+                            if temporary.exists():
+                                temporary.unlink()
+            synced_ids.append(task_id)
+        if synced_ids:
+            with self._lock:
+                self._db.executemany(
+                    "UPDATE tasks SET manifest_feature_synced = 1 WHERE id = ?",
+                    [(tid,) for tid in synced_ids],
+                )
+                self._db.commit()
 
     def _backfill_task_projects(self) -> None:
         """Infer project metadata for legacy tasks from their existing paths."""
         with self._lock:
-            rows = self._db.execute("SELECT * FROM tasks").fetchall()
-
+            rows = self._db.execute(
+                "SELECT id, output_dir, workflow_path, project_id, project_name, project_path, "
+                "project_inference_disabled, manifest_path "
+                "FROM tasks WHERE project_synced = 0 "
+                "OR (project_inference_disabled = 0 AND (project_id = '' OR project_name = ''))"
+            ).fetchall()
+        if not rows:
+            return
+        synced_ids: list[str] = []
         for row in rows:
-            task = self.row_to_task(row)
+            task = dict(row)
             task_id = str(task.get("id") or "").strip()
             if not task_id:
                 continue
@@ -4695,9 +4804,18 @@ class LocalStore:
                 }
                 if changes:
                     self.update_task(task_id, **changes)
-                    task = self.task(task_id) or {**task, **changes}
-            self._ensure_project_folder(task)
+                    task.update(changes)
+            if str(task.get("project_id") or "").strip() and str(task.get("project_name") or "").strip():
+                self._ensure_project_folder(task)
             self._sync_task_manifest_project_metadata(task)
+            synced_ids.append(task_id)
+        if synced_ids:
+            with self._lock:
+                self._db.executemany(
+                    "UPDATE tasks SET project_synced = 1 WHERE id = ?",
+                    [(tid,) for tid in synced_ids],
+                )
+                self._db.commit()
 
     @staticmethod
     def _clean_project_folder_name(name: str) -> str:
@@ -4739,13 +4857,15 @@ class LocalStore:
 
     def _backfill_project_registry(self) -> None:
         """Make every classified historical task visible as a persisted project folder."""
+        timestamp = now_ms()
         with self._lock:
-            rows = self._db.execute(
-                "SELECT project_id,project_name,project_path FROM tasks "
-                "WHERE project_id != '' AND project_name != ''"
-            ).fetchall()
-        for row in rows:
-            self._ensure_project_folder(dict(row))
+            self._db.execute(
+                "INSERT OR IGNORE INTO projects (id,name,path,created_at,updated_at) "
+                "SELECT DISTINCT project_id,project_name,project_path,?,? FROM tasks "
+                "WHERE project_id != '' AND project_name != ''",
+                (timestamp, timestamp),
+            )
+            self._db.commit()
 
     def telegram_project(self) -> dict[str, str]:
         """Return the persisted project reserved for Telegram inbound tasks."""
@@ -4766,24 +4886,43 @@ class LocalStore:
     def _backfill_telegram_projects(self) -> None:
         """Recover every historical Telegram inbound task into the reserved project."""
         with self._lock:
-            self._db.execute(
-                "UPDATE tasks SET submission_source='telegram' "
-                "WHERE LOWER(TRIM(submission_source)) = 'telegram' "
-                "OR stage_logs_json LIKE '%已从 Telegram 接收%' "
+            needs_source_fix = self._db.execute(
+                "SELECT 1 FROM tasks "
+                "WHERE LOWER(TRIM(submission_source)) != 'telegram' "
+                "AND (stage_logs_json LIKE '%已从 Telegram 接收%' "
                 "OR input_json LIKE '%input/telegram/%' "
-                "OR input_json LIKE '%telegram-inputs/%'"
-            )
-            self._db.commit()
-            rows = self._db.execute(
-                "SELECT * FROM tasks WHERE LOWER(TRIM(submission_source)) = 'telegram'"
-            ).fetchall()
-        if not rows:
+                "OR input_json LIKE '%telegram-inputs/%') "
+                "LIMIT 1"
+            ).fetchone()
+            if needs_source_fix:
+                self._db.execute(
+                    "UPDATE tasks SET submission_source='telegram', project_synced=0 "
+                    "WHERE LOWER(TRIM(submission_source)) != 'telegram' "
+                    "AND (stage_logs_json LIKE '%已从 Telegram 接收%' "
+                    "OR input_json LIKE '%input/telegram/%' "
+                    "OR input_json LIKE '%telegram-inputs/%')"
+                )
+                self._db.commit()
+            has_telegram = self._db.execute(
+                "SELECT 1 FROM tasks WHERE LOWER(TRIM(submission_source)) = 'telegram' LIMIT 1"
+            ).fetchone()
+        if not has_telegram:
             return
 
         project = self.telegram_project()
         self._ensure_project_folder(project)
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, output_dir, manifest_path, project_id, project_name, project_path, project_inference_disabled "
+                "FROM tasks WHERE LOWER(TRIM(submission_source)) = 'telegram' "
+                "AND (project_id != ? OR project_name != ? OR project_path != ? OR project_inference_disabled != 0 OR project_synced = 0)",
+                (project["id"], project["name"], project["path"]),
+            ).fetchall()
+        if not rows:
+            return
+        synced_ids: list[str] = []
         for row in rows:
-            task = self.row_to_task(row)
+            task = dict(row)
             task_id = str(task.get("id") or "").strip()
             if not task_id:
                 continue
@@ -4795,8 +4934,16 @@ class LocalStore:
             }
             if any(str(task.get(field) or "") != str(value or "") for field, value in changes.items()):
                 self.update_task(task_id, **changes)
-                task = self.task(task_id) or {**task, **changes}
+                task.update(changes)
             self._sync_task_manifest_project_metadata(task)
+            synced_ids.append(task_id)
+        if synced_ids:
+            with self._lock:
+                self._db.executemany(
+                    "UPDATE tasks SET project_synced = 1 WHERE id = ?",
+                    [(tid,) for tid in synced_ids],
+                )
+                self._db.commit()
 
     def project_folders(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -4921,7 +5068,7 @@ class LocalStore:
         finally:
             if temporary.exists():
                 temporary.unlink()
-        self._mark_task_workflow_available(task.get("id"))
+        self._mark_task_workflow_available(task.get("id"), manifest_feature_synced=True)
         return manifest_path
 
     def rename_project_folder(self, project_id: str, name: str) -> dict[str, Any]:
@@ -5034,7 +5181,7 @@ class LocalStore:
         finally:
             if temporary.exists():
                 temporary.unlink()
-        self._mark_task_workflow_available(task.get("id"))
+        self._mark_task_workflow_available(task.get("id"), manifest_feature_synced=True)
         return manifest_path
 
     def load_task_replay(self, task_id: str) -> dict[str, Any]:
@@ -5416,7 +5563,7 @@ class LocalStore:
             )
 
     def _backfill_task_outputs(self) -> None:
-        """Populate normalized task_outputs rows for unsynced tasks and schedule disk reconcile."""
+        """Populate normalized task_outputs rows for unsynced tasks without blocking startup."""
         with self._lock:
             unsynced_ids = [
                 str(row[0])
@@ -5428,16 +5575,7 @@ class LocalStore:
                 self._sync_task_outputs_locked(task_id, check_workflow=True)
             if unsynced_ids:
                 self._db.commit()
-            already_synced_with_outputs = [
-                str(row[0])
-                for row in self._db.execute(
-                    "SELECT id FROM tasks WHERE outputs_synced = 1 AND outputs_json != '[]'"
-                ).fetchall()
-            ]
-            unsynced_set = set(unsynced_ids)
-            self._outputs_reconcile_task_ids = [
-                task_id for task_id in already_synced_with_outputs if task_id not in unsynced_set
-            ]
+            self._outputs_reconcile_task_ids = []
 
     def refresh_outputs_index(self) -> None:
         """Re-verify on-disk availability, size, and mtime for all tasks with outputs."""
@@ -5548,17 +5686,41 @@ class LocalStore:
 
     def _backfill_usage_records(self) -> None:
         with self._lock:
-            task_ids = [str(row[0]) for row in self._db.execute("SELECT id FROM tasks").fetchall()]
-            for task_id in task_ids:
+            missing_ids = [
+                str(row[0])
+                for row in self._db.execute(
+                    "SELECT t.id FROM tasks t "
+                    "LEFT JOIN usage_records u ON u.task_id = t.id "
+                    "WHERE u.task_id IS NULL"
+                ).fetchall()
+            ]
+            for task_id in missing_ids:
                 # Do not run ffprobe while the HTTP service is still being
                 # constructed. The full media backfill starts after the
                 # listening socket is bound.
                 self._sync_usage_record_locked(task_id, probe_missing=False)
-            self._db.commit()
-            self._usage_backfill_task_ids = task_ids
+            if missing_ids:
+                self._db.commit()
+            video_probe_ids = [
+                str(row[0])
+                for row in self._db.execute(
+                    "SELECT t.id FROM tasks t "
+                    "LEFT JOIN usage_records u ON u.task_id = t.id "
+                    "WHERE t.outputs_json != '[]' "
+                    "AND (u.task_id IS NULL OR u.video_seconds IS NULL OR CAST(u.video_seconds AS REAL) <= 0) "
+                    "AND (LOWER(t.outputs_json) LIKE '%\"video/%' "
+                    "OR LOWER(t.outputs_json) LIKE '%.mp4%' "
+                    "OR LOWER(t.outputs_json) LIKE '%.mov%' "
+                    "OR LOWER(t.outputs_json) LIKE '%.webm%' "
+                    "OR LOWER(t.outputs_json) LIKE '%.mkv%' "
+                    "OR LOWER(t.outputs_json) LIKE '%.avi%' "
+                    "OR LOWER(t.outputs_json) LIKE '%.m4v%')"
+                ).fetchall()
+            ]
+            self._usage_backfill_task_ids = video_probe_ids
 
     def start_usage_backfill(self) -> None:
-        """Finish expensive video-duration backfill and output disk reconcile after startup."""
+        """Finish expensive video-duration backfill after startup without starving foreground requests."""
         with self._lock:
             if self._usage_backfill_thread and self._usage_backfill_thread.is_alive():
                 return
@@ -5585,8 +5747,9 @@ class LocalStore:
             with self._lock:
                 self._sync_task_outputs_locked(task_id, check_workflow=True)
                 processed += 1
-                if processed % 32 == 0:
+                if processed % 16 == 0:
                     self._db.commit()
+            time.sleep(0.005)
         if reconcile_ids:
             with self._lock:
                 self._db.commit()
@@ -5595,12 +5758,31 @@ class LocalStore:
             if self._usage_backfill_stop.is_set():
                 return
             with self._lock:
-                self._sync_usage_record_locked(task_id, probe_missing=True)
+                row = self._db.execute(
+                    "SELECT outputs_json FROM tasks WHERE id=?",
+                    (task_id,),
+                ).fetchone()
+            if not row:
+                continue
+            try:
+                outputs = json.loads(row["outputs_json"] or "[]")
+            except (TypeError, ValueError):
+                outputs = []
+            # Probe video durations outside self._lock so foreground API requests never block on ffprobe.
+            probed_seconds = _video_seconds_from_outputs(outputs, probe_missing=True)
+            if probed_seconds <= 0:
+                continue
+            with self._lock:
+                self._db.execute(
+                    "UPDATE usage_records SET video_seconds=? WHERE task_id=?",
+                    (_format_metric(probed_seconds, 3), task_id),
+                )
                 processed += 1
-                if processed % 32 == 0:
+                if processed % 16 == 0:
                     self._db.commit()
-        with self._lock:
-            self._db.commit()
+        if processed:
+            with self._lock:
+                self._db.commit()
 
     def close(self) -> None:
         self._usage_backfill_stop.set()
@@ -6321,6 +6503,14 @@ class LocalStore:
     def tasks(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._db.execute("SELECT * FROM tasks ORDER BY created_at DESC").fetchall()
+        return [self.row_to_task(row) for row in rows]
+
+    def tasks_by_status(self, status: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM tasks WHERE status=? ORDER BY created_at DESC",
+                (str(status or "").strip(),),
+            ).fetchall()
         return [self.row_to_task(row) for row in rows]
 
     def dispatchable_tasks(self) -> list[dict[str, Any]]:
@@ -7276,9 +7466,7 @@ class TaskManager:
 
     def _recover_tasks_on_startup(self) -> None:
         """Resolve files left by a previous process before resuming remote polling."""
-        for task in self.store.tasks():
-            if task.get("status") != "interrupted":
-                continue
+        for task in self.store.tasks_by_status("interrupted"):
             existing = self.store.existing_task_outputs(task)
             if self.store.local_outputs_match_task_records(task, existing):
                 self.store.update_task(

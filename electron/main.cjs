@@ -330,7 +330,7 @@ async function waitForBackend(port) {
   const deadline = Date.now() + healthTimeoutMs;
   while (Date.now() < deadline) {
     if (await checkBackend(port)) return;
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error(`Python 本地服务未能在 ${healthTimeoutMs / 1000} 秒内启动`);
 }
